@@ -1,0 +1,166 @@
+import energy.{Meter, Profile};
+import workloads.{day_mah, DAY};
+import simulation.{Simulation};
+
+@test
+fn simultaneous_cpu_radio_and_scan_are_counted_once() {
+    var m = Meter.new();
+    let p = Profile { board_na: 0, divider_na: 0, cpu_na: 4000, tx_na: 6000, rx_na: 3000,
+        sleep_na: 1000, scan_us: 10, scan_extra_na: 1000, ..default };
+    m.sample(p);
+    m.cpu(15);
+    m.send(5, 5, 10, 0, false);
+    m.advance(8);
+    m.advance(20);
+    assert(m.active == 15 && m.sleep() == 5 && m.scan == 10);
+    assert(m.peripheral == 20 && m.tx == 5 && m.rx == 10);
+    // 20 baseline + 45 CPU + 10 scan + 25 TX + 20 RX, in uA.us.
+    assert(m.average_ua(p) == 6.0f64);
+}
+
+@test
+fn high_frequency_clock_overlap_has_no_double_charge() {
+    var m = Meter.new();
+    let p = Profile { board_na: 0, divider_na: 0, cpu_na: 4000, tx_na: 6000, rx_na: 3000,
+        sleep_na: 1000, scan_us: 10, scan_extra_na: 1000, crystal_extra_na: 5000, ..default };
+    m.start_clock();
+    m.sample(p);
+    m.cpu(15);
+    m.send(5, 5, 10, 0, false);
+    m.advance(8);
+    m.advance(25);
+    m.stop_clock();
+    m.advance(30);
+    assert(m.crystal == 25 && m.crystal_idle == 5 && m.peripheral == 25);
+    assert(m.active == 15 && m.sleep() == 15 && !m.warm());
+    // Base 30, CPU 45, scan 10, TX 25, RX 20, HFXO alone 25.
+    assert(m.average_ua(p) > 5.166f64 && m.average_ua(p) < 5.167f64);
+}
+
+@test
+fn sleep_shipping_and_no_battery_are_distinct() {
+    let p = Profile { board_na: 1000, divider_na: 0, sleep_na: 2000, off_na: 500, ..default };
+    var m = Meter.new();
+    m.advance(DAY);
+    assert(m.sleep() == DAY && m.average_ua(p) == 3.0f64);
+    assert(day_mah(m, p) > 0.0719f64 && day_mah(m, p) < 0.0721f64);
+    m.off = true;
+    m.advance(DAY * 2u64);
+    assert(m.system_off == DAY && m.average_ua(p) == 2.25f64);
+    m.power(false);
+    m.advance(DAY * 3u64);
+    assert(m.unplugged == DAY && m.sleep() == DAY && m.average_ua(p) == 1.5f64);
+}
+
+@test
+fn peak_power_includes_discovery_retries_and_heartbeats() can(Panic) {
+    var s = Simulation.new(3);
+    s.air.faults.burst = 3;
+    s.key(2, true);
+    s.after(1500000);
+    let m = s.halves[0].meter;
+    assert(m.tx > 0 && m.peak == m.tx && m.boost == m.tx);
+    // Both initial copies and one retry of the probe are lost. The
+    // planned copy counts towards physical TX, not timeout retries.
+    assert(m.retries == 2 && s.halves[0].tx.retries == 2 && m.attempts < 50 && m.wakeups == 1);
+    s.release_all();
+    s.after(100000);
+    let events = s.clock.events;
+    s.after(DAY);
+    assert(s.clock.events == events && s.halves[0].sleeping());
+}
+
+@test
+fn rng_overlap_power_cut_and_irq_cost_are_accounted_once() {
+    var m = Meter.new();
+    let p = Profile { board_na: 0, divider_na: 0, cpu_na: 4000, tx_na: 6000, rx_na: 3000,
+        sleep_na: 1000, rng_na: 2000, scan_us: 5, scan_extra_na: 0, rng_irq_us: 2,
+        crystal_extra_na: 5000, ..default };
+    m.start_clock();
+    m.sample(p);
+    m.send(5, 5, 10, 0, false);
+    m.rng_start();
+    m.advance(10);
+    m.rng_byte(p, false);
+    m.advance(20);
+    m.rng_byte(p, true);
+    m.advance(25);
+    m.power(false);
+    m.advance(30);
+    assert(m.rng == 20 && m.rng_irqs == 2 && m.active == 9 && m.unplugged == 5);
+    assert(m.peripheral == 25 && m.crystal_idle == 3 && m.sleep() == 16);
+    // Base 25, CPU 27, TX 25, RX 20, RNG 20, HFXO alone 15.
+    assert(m.average_ua(p) > 4.399f64 && m.average_ua(p) < 4.401f64);
+}
+
+@test
+fn both_sides_use_eight_dbm_from_the_first_frame_in_both_directions() can(Panic) {
+    for side in 0usize..2usize {
+        var s = Simulation.new(234);
+        s.air.faults.uplink_min_dbm[side] = 8;
+        s.air.faults.downlink_min_dbm[side] = 8;
+        let pos = if side == 0 { 1usize } else { 10usize };
+        s.key(pos, true);
+        s.after(30000);
+        let at = 4usize + side * 28usize;
+        assert(s.hub.diagnostics()[at + 22usize] == 8 && s.hub.diagnostics()[at + 23usize] == 8);
+        s.after(1350000);
+        assert(s.host.count == 1 && s.host.last.down(if side == 0 { 20u8 } else { 19u8 }));
+        s.key(pos, false);
+        s.after(30000);
+        let m = s.halves[side].meter;
+        assert(m.peak == m.tx && m.tx != 0 && m.retries == 0 && s.hub.expired == 0);
+        assert(s.host.count == 2 && s.halves[side].sleeping());
+    }
+}
+
+@test
+fn peak_is_not_charged_twice() {
+    var m = Meter.new();
+    let p = Profile { board_na: 0, divider_na: 1000, sleep_na: 1000, boost_na: 4000,
+        peak_na: 8000, adc_us: 2, adc_extra_na: 10000, ..default };
+    m.samples = 1;
+    m.send(0, 10, 0, 4, false);
+    m.advance(10);
+    m.send(0, 10, 0, 8, true);
+    m.advance(20);
+    assert(m.peak == 10 && m.boost == 20 && m.average_ua(p) == 8.0f64);
+}
+
+@test
+fn first_contact_waits_for_twelve_bytes_after_power_on() can(Panic) {
+    var s = Simulation.new(487);
+    s.reset(0);
+    s.key(1, true);
+    let ready = s.profile.rng_start_us + 12u64 * s.profile.rng_byte_us;
+    s.after(ready - 1u64);
+    assert(s.halves[0].meter.rng_irqs == 11 && s.halves[0].meter.attempts == 0);
+    s.after(16000);
+    assert(s.host.last.down(20) && s.hub.accepted == 1);
+    // The refill overlaps boot. One continuous run supplies 36 bytes.
+    let m = s.halves[0].meter;
+    assert(m.rng_runs == 1 && m.rng_irqs == 36 && m.rng == ready + 24u64 * s.profile.rng_byte_us);
+    s.release_all();
+    s.after(20000);
+    assert(s.halves[0].meter.rng_irqs == 36 && s.halves[0].sleeping());
+    s.reset(0);
+    s.after(ready);
+    s.power(0, false);
+    let interrupted = s.halves[0].meter;
+    s.after(DAY);
+    assert(s.halves[0].meter.rng == interrupted.rng && s.halves[0].meter.rng_irqs == interrupted.rng_irqs);
+}
+
+@test
+fn lost_hello_ack_does_not_consume_a_second_random_block() can(Panic) {
+    var s = Simulation.new(5);
+    s.air.faults.ack_loss = 10000;
+    s.key(1, true);
+    s.after(10000);
+    assert(s.halves[0].meter.retries >= 2 && s.hub.duplicates >= 1);
+    let m = s.halves[0].meter;
+    assert(m.rng_runs == 1 && m.rng_irqs == 12 && m.rng == 1568);
+    s.air.faults.ack_loss = 0;
+    s.after(18000);
+    assert(s.host.last.down(20));
+}

@@ -1,0 +1,152 @@
+import simulation.{Simulation};
+import standby.{Standby, PERIOD, LISTEN, BURST, KEEP_US, COOLDOWN};
+import endpoint.{Endpoint};
+import hid.{Output, Report, CAPACITY};
+import timebase.{NEVER};
+import scenario.{recover};
+import timeline.{play_input};
+
+@test
+fn short_tap_survives_remote_resume_in_both_protocols() can(Panic) {
+    for boot in [false, true] {
+        var endpoint = Endpoint.new();
+        endpoint.boot = boot;
+        var q = Output.new();
+        var down = Report.empty();
+        down.add(20, 0);
+        let start = u32.MAX - 4000u32;
+        endpoint.suspend(q, true, start, false);
+        q.emit(down);
+        assert(endpoint.sleep.request(start, true, true));
+        q.emit(Report.empty());
+        assert(endpoint.next(inout q) == None && q.count == 2);
+        assert(!endpoint.sleep.request(1000, true, true));
+        endpoint.resume(inout q, boot, 75000);
+        for expected in [down, Report.empty()] {
+            let item = endpoint.next(inout q) ?? panic("lost wake key");
+            assert(item.state == expected && item.id == if boot { 0u32 } else { 1u32 });
+            endpoint.accepted(inout q, item);
+        }
+        assert(q.count == 0 && endpoint.sent == Report.empty());
+    }
+}
+
+@test
+fn never_replay_after_deadline_overflow_unplug_or_protocol_change() can(Panic) {
+    for mode in 0usize..6usize {
+        var endpoint = Endpoint.new();
+        var q = Output.new();
+        var down = Report.empty();
+        down.add(20, 0);
+        if mode == 5 { q.emit(down); q.emit(Report.empty()); }
+        endpoint.suspend(q, true, 0, false);
+        assert(endpoint.sleep.request(5000, true, false));
+        let count = if mode == 0 { CAPACITY } else { 1usize };
+        for i in 0usize..count { q.emit(down); q.emit(Report.empty()); }
+        if mode == 0 { assert(q.overflows != 0); }
+        if mode == 1 { endpoint.sleep.advance(KEEP_US + 5000u32); }
+        if mode == 2 { endpoint.reconnect(inout q, false); }
+        else { endpoint.resume(inout q, mode == 3, if mode == 4 { KEEP_US + 5000u32 } else { 9000u32 }); }
+        var seen = 0usize;
+        while let Some(item) = endpoint.next(inout q) {
+            assert(item.state == Report.empty());
+            endpoint.accepted(inout q, item);
+            seen += 1usize;
+        }
+        assert(seen == if mode == 3 { 1usize } else { 2usize });
+    }
+}
+
+@test
+fn bounded_rx_windows_survive_wrap_and_limit_extensions() can(Panic) {
+    let at = u32.MAX - 300u32;
+    var state = Standby.begin(at, true, true, 0);
+    assert(state.delay(at) == LISTEN);
+    assert(state.listening(at +% (LISTEN - 1u32)));
+    assert(!state.listening(at +% LISTEN));
+    assert(!state.covers(at +% PERIOD +% 12u32, 209));
+    assert(state.covers(at +% PERIOD +% 209u32, 209));
+    state.heard(at);
+    assert(state.listening(at +% LISTEN));
+    state.heard(at +% 1000u32);
+    state.advance(at +% BURST);
+    assert(!state.listening(at +% BURST));
+    state.heard(at +% BURST);
+    assert(state.deadline(at +% BURST) == COOLDOWN - BURST);
+    state.advance(at +% COOLDOWN);
+    state.heard(at +% COOLDOWN);
+    assert(state.deadline(at +% COOLDOWN) == BURST);
+    var off = Standby.begin(at, false, true, 0);
+    off.heard(at);
+    assert(!off.listening(at) && off.delay(at) == NEVER);
+    assert(!off.request(at, true, true));
+}
+
+@test
+fn sleep_never_replays_an_unauthorized_tap_or_stale_modifiers() can(Panic) {
+    var s = Simulation.new(204);
+    assert(play_input(inout s, "0 suspend 0\n9001 down 41\n19001 up 41\n85000 resume 0\n95000 end 0\n"));
+    assert(s.host.wake_requests == 0 && s.host.last == Report.empty());
+    for i in 0u64..s.host.count { assert((s.host.at(i) ?? panic("no report")).value == Report.empty()); }
+    assert(recover(inout s));
+    var other = Simulation.new(205);
+    assert(play_input(inout other, "0 suspend 1\n10000 down 41\n25000 up 41\n220000 resume 0\n240000 end 0\n"));
+    assert(other.host.wake_requests == 1 && other.host.last == Report.empty());
+    for i in 0u64..other.host.count { assert((other.host.at(i) ?? panic("no report")).value == Report.empty()); }
+}
+
+@test
+fn host_resume_after_a_long_sleep_does_not_revive_a_stale_wake() can(Panic) {
+    var s = Simulation.new(27);
+    s.suspend(true);
+    s.after(7122);
+    s.key(1, true);
+    s.after(11000);
+    s.key(1, false);
+    s.after(0x100000000u64 + 30000u64);
+    assert(s.host.wake_requests == 1 && s.host.count == 0);
+    s.resume();
+    s.after(20000);
+    for i in 0u64..s.host.count { assert((s.host.at(i) ?? panic("no report")).value == Report.empty()); }
+    assert(recover(inout s));
+}
+
+@test
+fn held_key_and_lost_release_do_not_stick_across_resume() can(Panic) {
+    var s = Simulation.new(999);
+    s.suspend(true);
+    s.after(5100);
+    s.key(41, true);
+    s.after(30000);
+    assert(s.host.wake_requests == 1 && s.host.count == 0);
+    s.resume();
+    s.after(3000);
+    assert(s.host.last.mods == 8);
+    s.air.faults.blackout = true;
+    s.key(41, false);
+    s.after(220000);
+    assert(s.host.last == Report.empty());
+    assert(recover(inout s));
+}
+
+@test
+fn modifier_already_held_before_suspend_keeps_shortcut_intact() can(Panic) {
+    var s = Simulation.new(839);
+    s.key(24, true);
+    s.after(22000);
+    assert(s.host.last.mods == 1 && s.hub.keys.usb.count == 0);
+    let count = s.host.count;
+    s.suspend(true);
+    s.after(4300);
+    s.key(8, true);
+    s.after(11000);
+    s.key(8, false);
+    s.after(22000);
+    assert(s.host.wake_requests == 1 && s.host.count == count);
+    s.resume();
+    s.after(9000);
+    let gesture = s.host.at(count) ?? panic("missing shortcut");
+    assert(gesture.value.mods == 1 && gesture.value.down(12));
+    assert(s.host.last.mods == 1 && !s.host.last.down(12));
+    assert(recover(inout s));
+}

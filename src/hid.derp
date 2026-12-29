@@ -1,0 +1,125 @@
+// USB report IDs 1 (modifiers and usages 0..111) and 2 (consumer bitmap).
+// The same logical reports drive the virtual host and the nRF USB adapter.
+pub const CONSUMER: [u8; 5] = [0xb5u8, 0xb6u8, 0xcdu8, 0xe9u8, 0xeau8];
+pub const CAPACITY: usize = 32usize;
+
+pub struct Report {
+    pub mods: u8 = 0u8,
+    pub keys: [u8; 14] = [0u8; 14],
+    pub media: u8 = 0u8,
+}
+
+impl Report {
+    pub fn empty() -> Report { return Report { ..default }; }
+
+    pub fn down(self, code: u8) -> bool {
+        return code < 112 && (self.keys[(code / 8u8) as usize] & (1u8 << ((code & 7u8) as u32))) != 0;
+    }
+
+    pub fn add(inout self, code: u8, mods: u8) {
+        self.mods |= mods;
+        if code > 0 && code < 112 {
+            self.keys[(code / 8u8) as usize] |= 1u8 << ((code & 7u8) as u32);
+        }
+    }
+
+    pub fn consumer(inout self, code: u8) {
+        for i in 0usize..5usize {
+            if CONSUMER[i] == code { self.media |= 1u8 << (i as u32); }
+        }
+    }
+
+    pub fn keyboard(self) -> [u8; 15] {
+        var bytes = [0u8; 15];
+        bytes[0] = self.mods;
+        for i in 0usize..14usize { bytes[i + 1usize] = self.keys[i]; }
+        return bytes;
+    }
+
+    pub fn boot(self) -> [u8; 8] {
+        var bytes = [0u8; 8];
+        bytes[0] = self.mods;
+        var index = 2usize;
+        for code in 1usize..112usize invariant(index >= 2usize && index <= 8usize) {
+            if self.down(code as u8) {
+                if index == 8 {
+                    for i in 2usize..8usize { bytes[i] = 1u8; }
+                    break;
+                }
+                bytes[index] = code as u8;
+                index += 1usize;
+            }
+        }
+        return bytes;
+    }
+}
+
+pub struct Output invariant(self.head < 32usize && self.count <= 32usize) {
+    pub current: Report,
+    reports: [Report; 32],
+    pub head: usize = 0usize,
+    pub count: usize = 0usize,
+    pub overflows: u32 = 0u32,
+}
+
+impl Output {
+    pub fn new() -> Output
+        ensures(result.head == 0usize && result.count == 0usize)
+    {
+        return Output { current: Report.empty(), reports: [Report.empty(); 32], ..default };
+    }
+
+    fn append(inout self, value: Report)
+        requires(self.count < CAPACITY)
+        ensures(self.head == old(self.head) && self.count == old(self.count) + 1usize)
+    {
+        self.reports[(self.head + self.count) % CAPACITY] = value;
+        self.count += 1usize;
+    }
+
+    pub fn resync(inout self)
+        ensures(self.head < 32usize && self.count <= 32usize)
+    {
+        self.head = 0;
+        self.count = 0;
+        self.append(Report.empty());
+        let current = self.current;
+        if current != Report.empty() { self.append(current); }
+    }
+
+    pub fn emit(inout self, value: Report)
+        ensures(self.head < 32usize && self.count <= 32usize)
+    {
+        let old = self.current;
+        if value == old { return; }
+        self.current = value;
+        // A modified usage has to disappear one USB transaction before its
+        // implicit modifiers. Physical modifiers held by other keys stay set.
+        let split = (old.mods & ~value.mods) != 0 && old.keys != value.keys;
+        if self.count + (if split { 2usize } else { 1usize }) > CAPACITY {
+            self.overflows = self.overflows +% 1u32;
+            self.resync();
+            return;
+        }
+        if split {
+            var intermediate = value;
+            intermediate.mods |= old.mods;
+            self.append(intermediate);
+        }
+        self.append(value);
+    }
+
+    pub fn peek(self) -> Option[Report] {
+        if self.count == 0 { return None; }
+        return Some(self.reports[self.head]);
+    }
+
+    pub fn pop(inout self) -> Option[Report]
+        ensures(self.head < 32usize && self.count <= 32usize)
+    {
+        let report = try self.peek();
+        self.head = (self.head + 1usize) % CAPACITY;
+        self.count -= 1usize;
+        return Some(report);
+    }
+}

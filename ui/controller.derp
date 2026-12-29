@@ -1,0 +1,160 @@
+import peripherals.simulation.{Simulation};
+import std.alloc.str.{StrBuf};
+import peripherals.timeline.{input};
+import peripherals.matrix.{scan, position};
+import peripherals.virtual.{Fault};
+import std.core.registration.{Target};
+import rune.{target_id};
+import std.core.time.{Instant};
+
+pub const PAUSE: usize = 42usize;
+pub const STEP: usize = 43usize;
+pub const STEP_TEN: usize = 44usize;
+pub const STEP_LONG: usize = 45usize;
+pub const RELEASE: usize = 46usize;
+pub const MOUSE: usize = 47usize;
+pub const BLACKOUT: usize = 48usize;
+pub const USB: usize = 49usize;
+pub const LOSS: usize = 50usize;
+pub const ACK: usize = 52usize;
+pub const DELAY: usize = 54usize;
+pub const LEFT: usize = 56usize;
+pub const RIGHT: usize = 57usize;
+pub const DONGLE: usize = 58usize;
+pub const BUSY: usize = 59usize;
+pub const RESERVE: usize = 60usize;
+pub const CONTROLS: usize = 61usize;
+pub const NONE: usize = CONTROLS;
+
+fn adjust(value: u32, more: bool, step: u32, limit: u32) -> u32 {
+    if more { return if value > limit - step { limit } else { value + step }; }
+    return if value < step { 0u32 } else { value - step };
+}
+
+// Only pointer actions from this window drive pins. The simulation owns all
+// debouncing, timers, reports, link state and power accounting.
+@not_send
+pub struct Desk {
+    pub sim: Simulation,
+    pub seed: u64,
+    pub ids: [Target; CONTROLS],
+    pub paused: bool = false,
+    pub uinput: bool = false,
+    pub muted: bool = false,
+    pub focused: bool = false,
+    pub held: usize = NONE,
+    pub hover: usize = NONE,
+    pub pinned: [bool; 42] = [false; 42],
+    pub last_ns: Option[u64] = None,
+    pub width: u32 = 1200u32,
+    pub height: u32 = 836u32,
+}
+
+impl Desk {
+    pub fn new(seed: u64) -> Desk can(Panic) {
+        let first = target_id(0u64);
+        var ids = [first; CONTROLS];
+        for i in 1usize..CONTROLS { ids[i] = target_id(i as u64); }
+        return Desk { sim: Simulation.new(seed), ids: ids, seed: seed, ..default };
+    }
+
+    pub fn index(self, id: u64) -> usize {
+        for i in 0usize..CONTROLS { if self.ids[i].id() == id { return i; } }
+        return NONE;
+    }
+
+    pub fn down(self, pos: usize) -> bool {
+        return pos < 42 && (self.held == pos || self.pinned[pos]);
+    }
+
+    pub fn restore_pins(inout self) {
+        self.paused = true;
+        self.held = NONE;
+        for side in 0usize..2usize {
+            let raw = scan(side, self.sim.halves[side].pins.columns);
+            for i in 0usize..21usize {
+                self.pinned[position(side, i)] = raw & (1u32 << (i as u32)) != 0;
+            }
+        }
+    }
+
+    pub fn release(inout self, inout log: StrBuf) -> Result[(), Fault] can(Alloc) {
+        if self.held == NONE && self.pinned == [false; 42] { return Ok(()); }
+        self.held = NONE;
+        self.pinned = [false; 42];
+        return input(inout self.sim, inout log, "release", 0);
+    }
+
+    pub fn lift(inout self, inout log: StrBuf) -> Result[(), Fault] can(Alloc) {
+        let pos = self.held;
+        self.held = NONE;
+        if pos < 42 && !self.pinned[pos] { try input(inout self.sim, inout log, "up", pos as u32); }
+        return Ok(());
+    }
+
+    pub fn contact(inout self, pos: usize, pin: bool, inout log: StrBuf) -> Result[(), Fault] can(Alloc) {
+        if pos >= 42 { return Ok(()); }
+        if pin || self.paused {
+            self.pinned[pos] = !self.pinned[pos];
+        } else {
+            try self.lift(inout log);
+            self.held = pos;
+        }
+        let down = self.down(pos);
+        return input(inout self.sim, inout log, if down { "down" } else { "up" }, pos as u32);
+    }
+
+    pub fn advance(inout self, elapsed: u64) -> Result[(), Fault] {
+        if elapsed == 0 { return Ok(()); }
+        let until = checked_add(self.sim.clock.now, elapsed) ?? return Err(Fault.Range);
+        return self.sim.run_until(until);
+    }
+
+    pub fn sync(inout self, now: Instant) -> Result[(), Fault] {
+        let last = self.last_ns ?? now.as_ns();
+        let delta = if now.as_ns() >= last { now.as_ns() - last } else { 0u64 };
+        self.last_ns = Some(now.as_ns() - delta % 1000u64);
+        // Returning from suspend must not request hours of 1 kHz traffic.
+        if !self.paused { try self.advance(if delta > 250000000 { 250000u64 } else { delta / 1000u64 }); }
+        return Ok(());
+    }
+
+    pub fn action(inout self, id: usize, inout log: StrBuf) -> Result[(), Fault] can(Alloc) {
+        if id < 42 { return self.contact(id, true, inout log); }
+        if id == PAUSE { self.paused = !self.paused; }
+        else if id >= STEP && id <= STEP_LONG {
+            self.paused = true;
+            let d = if id == STEP { 1000u64 } else if id == STEP_TEN { 10000u64 } else { 250000u64 };
+            try self.advance(d);
+        } else if id == RELEASE { return self.release(inout log); }
+        else if id == MOUSE {
+            let v = if self.sim.mouse { 0u32 } else { 1u32 };
+            return input(inout self.sim, inout log, "mouse", v);
+        } else if id == RESERVE {
+            let v = if self.sim.reserved { 0u32 } else { 1u32 };
+            return input(inout self.sim, inout log, "reserve", v);
+        } else if id == BLACKOUT {
+            let v = if self.sim.air.faults.blackout { 0u32 } else { 1u32 };
+            return input(inout self.sim, inout log, "blackout", v);
+        } else if id == USB {
+            if self.sim.endpoint.sleep.active { return input(inout self.sim, inout log, "resume", 0); }
+            let v = if self.sim.host.connected { 0u32 } else { 1u32 };
+            return input(inout self.sim, inout log, "usb", v);
+        } else if id == LOSS || id == LOSS + 1usize {
+            let v = adjust(self.sim.air.faults.loss, id > LOSS, 500, 10000);
+            return input(inout self.sim, inout log, "loss", v);
+        } else if id == ACK || id == ACK + 1usize {
+            let v = adjust(self.sim.air.faults.ack_loss, id > ACK, 500, 10000);
+            return input(inout self.sim, inout log, "ack_loss", v);
+        } else if id == DELAY || id == DELAY + 1usize {
+            let v = adjust(self.sim.air.faults.latency, id > DELAY, 50, 250000);
+            return input(inout self.sim, inout log, "latency", v);
+        } else if id >= LEFT && id <= DONGLE {
+            return input(inout self.sim, inout log, "reset", (id - LEFT) as u32);
+        } else if id == BUSY {
+            let mask = if self.sim.air.faults.busy_channels == 0 { 1u32 << (self.sim.hub.channel as u32) } else { 0u32 };
+            return input(inout self.sim, inout log, "busy", mask);
+        }
+        return Ok(());
+    }
+}

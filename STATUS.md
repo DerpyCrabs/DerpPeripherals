@@ -1,0 +1,47 @@
+# Project status
+
+- [x] Verified Choc revision, ZMK history, board pinout, Omarchy bindings, flash layout, ESB framing, and initial DerpL freestanding constraints. Imported local ZMK recovery UF2 images into `.local/recovery`.
+- [x] Unit-tested shared matrix scanner, virtual GPIO and clock, all 210 keymap bindings, layers, combos, and HID queue.
+- [x] Verified full half -> dongle -> virtual USB path, including sleep, reset, Super+arrow window commands, and recovery.
+- [x] Added authentication, fault injection, trace record/replay, property tests with shrinking, and 1000 Hz mouse load simulation (mouse packet losses tracked independently).
+- [x] Modeled seven daily energy profiles, nine single-key latency modes, and four simultaneous-input modes. Results and caveats are in [docs/measurements.md](docs/measurements.md).
+- [x] Landed Cortex-M4F backend, ABI, and regressions in DerpL (`07568ad`), with all 1597 SDK suites passing.
+- [x] Shared HID state machine across Linux and XIAO; implemented hardware GPIO, RTC, IRQ, and RADIO drivers; built initial ARM objects and dongle ELF.
+- [x] Built ELF, HEX, BIN, UF2, and linker maps for all three roles with LOAD segment, vector table, and flash bound checks; verified ZMK restore images.
+- [x] Executed all three ARM ELFs in Unicorn from Reset to USB HID report, covering both halves, packet loss, races, Super+arrow, and restarts; ran TinyUSB stub DCD under ASan/UBSan.
+- [x] Calibrated timing assumptions against ARM Thumb instruction counts; tested all 1000 mouse phases and virtual clock wraparound.
+- [x] Built interactive Rune simulator verifying rotated thumb keys, matrix input, and radio state offscreen and under isolated Wayland.
+- [x] Added USB HID diagnostics, optional uinput bridge, CLI wrappers, and clean builds (16 DerpL suites, 93 Bun checks, 10 TinyUSB scenarios).
+- [x] Fixed dropped releases on link loss, channel rediscovery after reset, and collision recovery; zero dropped chords across 4000 1 kHz mouse series.
+- [x] Added Choc layout importer checks, accumulated mouse deltas, validated TOML energy profiles, and self-contained profile replay headers.
+- [x] Verified snapshot ordering, RTC wraparound, and 144,000 cross-half pairs. [Time to report](docs/measurements.md) under mouse contention can still exceed 20 ms in worst-case collisions.
+- [x] Batched RNG refill into a single run per 12-byte block with IRQ and current accounting; verified boot with a held key across all three ELFs.
+- [x] Handled both XIAO SPI NOR flash variants (GD25Q16 / P25Q16H) with Deep Power-Down; emulator decodes SPI commands and checks GPIO settle time.
+- [x] Tested three-ELF radio collisions, channel hopping on RSSI and CRC error bursts, and ACK priority ahead of USB tasks.
+- [x] Added HID Feature 4 peak stack high-water mark query; ARM response matches RAM fill inspection in Unicorn.
+- [x] Verified cross-half modifier ordering across 168,000 scenarios (Ctrl, Shift, Super, MO layers) including full release sequences.
+- [x] Tuned wake behavior so single-hand gaming keeps the idle half asleep without waiting on its response.
+- [x] Added interactive Rune session recording with byte-identical frame replay, pause/resume, and dropped Super release tests.
+- [x] Implemented USB Suspend, duty-cycled RX during remote wakeup, and buffered short taps until Resume (verified across 50,000 phases, Ctrl+I, long sleep, cancel, and wake-disabled paths).
+- [x] Verified reproducible builds from a clean Git archive with fresh keys and byte-identical UF2 rebuilds with identical keys.
+- [x] Added scanner-timestamp combo boundary comparison and offline hold rediscovery (224,000 boundary checks, 6400 blackout holds, plus ARM ELF scenarios; see [combo boundary and hold](docs/measurements.md#combo-boundary-and-hold)).
+- [x] Rejected single-Reset UF2 magic (`0x87EEB07C`), reported `RESETREAS`, separated half VBUS handling, and verified BOOT keys, fault recovery, and safe System OFF on ARM.
+- [x] Verified [200 ms MT4 threshold](docs/measurements.md#mt4-window-layer) across 10,240 S / Super+Left sequences and 24 ms blackouts on ARM.
+- [x] Verified [15-minute idle recovery](docs/measurements.md#recovery-after-idle) across 28,000 sequences including dongle resets and 1 kHz mouse load with zero ordering errors.
+- [x] Modeled [mouse airtime slot reservation](docs/measurements.md#mouse-airtime-slot-reservation) in the simulator, achieving 1000 Hz during typing and gaming on a clean channel.
+- [ ] Physical mouse hardware: implement post-sleep phase sync and verify timing margin, power draw, and USB intervals on independent clocks.
+- [x] Eliminated stale-format HID report on `SET_PROTOCOL`; verified on ARM TinyUSB before first poll, with a held key, and mid-DMA.
+- [x] Fixed debugger-less boot (no SysTick under WFI), persistent fault reason across reboot, and USB state transitions; verified all 42 switches end-to-end to EP1 on ARM.
+- [x] Identified XIAO-SENSE bootloader (UF2 0.6.1, S140 7.3.0) and verified byte-for-byte match between installed ZMK and recovery UF2 images.
+- [x] [Flashed and verified dongle](docs/bringup.md#dongle-bring-up) (160/160 UF2 blocks matched; double-Reset, cold boot, USB HID, and diagnostic Feature reports working).
+- [x] [Flashed and verified left half](docs/bringup.md#left-half-bring-up) (86/86 blocks matched; battery-powered typing over dongle verified).
+- [x] [Flashed and verified right half](docs/bringup.md#right-half-bring-up) (88/88 blocks matched; single keys and cross-half Shift+key verified).
+- [x] Fixed false combos during fast sequential typing across all four pairs in both directions (simulator and Unicorn ARM); [updated dongle](docs/bringup.md#dongle-combo-fix-update) and verified `dk kd` on hardware.
+- [x] Added Q+I regression test (`src/shortcut_tests.derp`) verifying Q arrives first with and without mouse load.
+- [x] Matched ZMK 5/5 ms integrator debounce, queued tap recovery during fades, and short-tap USB wakeup ([ZMK filter build](docs/measurements.md#zmk-filter-build)).
+- [x] Added authenticated [host-triggered UF2 entry](docs/bootloader.md#entering-uf2-from-the-host) (HID Feature 5) and flashed all three boards.
+- [x] Fixed dropped keys during held Shift after radio fades; verified Shift+P and Shift+F+J combos in Unicorn.
+- [x] Added per-half link counters and activity-triggered battery voltage telemetry (HID Feature 6) and flashed all three boards.
+- [x] Switched all three roles to fixed +8 dBm TX power with queued tap recovery and one-way fade channel hopping, flashed all three boards, and confirmed clean daily-driver operation.
+- [x] Added Z3 formal verification contracts across firmware/protocol modules and hardened radio DMA and error handling.
+- [ ] Perform bench measurements on physical boards: contact-to-USB latency (p50/p95/p99/max) and metered battery current vs ZMK.

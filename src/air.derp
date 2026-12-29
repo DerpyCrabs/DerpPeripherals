@@ -1,0 +1,159 @@
+import std.core.effect.{SeededRng};
+import radio_frame.{Packet, CHALLENGE, ACK, MOTION, RAMP_US, FRAME_US};
+import virtual.{Clock, SLOTS};
+
+// Slots 0..11 are fixed device timers. The remaining registrations carry
+// independent, bounded flights, even while the sender is retransmitting.
+pub const FIRST_FLIGHT: usize = 12usize;
+const FLIGHTS: usize = SLOTS - FIRST_FLIGHT;
+pub const MOUSE_PERIOD: u64 = 1000u64;
+
+pub struct Faults {
+    // All probabilities are in basis points (10000 means 100%).
+    pub loss: u32 = 0u32,
+    pub ack_loss: u32 = 0u32,
+    pub duplicate: u32 = 0u32,
+    pub corrupt: u32 = 0u32,
+    pub reorder: u32 = 0u32,
+    pub latency: u32 = 0u32,
+    pub jitter: u32 = 0u32,
+    pub burst: u32 = 0u32,
+    pub busy_channels: u8 = 0u8,
+    pub blackout: bool = false,
+    // Deterministic link margin tests. Independent of stochastic loss.
+    pub uplink_min_dbm: [u8; 2] = [0u8; 2],
+    pub downlink_min_dbm: [u8; 2] = [0u8; 2],
+}
+
+pub struct Flight {
+    pub packet: Packet,
+    pub downlink: bool = false,
+    pub channel: usize = 0usize,
+    start: u64 = 0u64,
+    end: u64 = 0u64,
+    pub used: bool = false,
+    pub lost: bool = false,
+    duplicate: bool = false,
+}
+
+impl Flight {
+    pub fn launched(self) -> u64 { return self.start - RAMP_US; }
+
+    fn new() -> Flight { return Flight { packet: Packet.empty(), ..default }; }
+}
+
+pub struct Air {
+    pub faults: Faults,
+    flights: [Flight; FLIGHTS],
+    rng: SeededRng,
+    pub collisions: u64 = 0u64,
+    pub lost: u64 = 0u64,
+    pub corrupted: u64 = 0u64,
+    pub overflow: u64 = 0u64,
+    pub duplicates: u64 = 0u64,
+    pub reordered: u64 = 0u64,
+    pub frames: u64 = 0u64,
+    pub occupied: usize = 0usize,
+}
+
+impl Air {
+    pub fn new(seed: u64) -> Air {
+        return Air {
+            faults: Faults { ..default }, flights: [Flight.new(); FLIGHTS],
+            rng: SeededRng.new(seed), ..default
+        };
+    }
+
+    fn chance(inout self, basis: u32) -> bool {
+        return basis != 0 && self.rng.next_u64() % 10000u64 < (basis as u64);
+    }
+
+    pub fn blocked(self, channel: usize) -> bool {
+        return (self.faults.busy_channels & (1u8 << (channel as u32))) != 0;
+    }
+
+    pub fn keyboard_pending(self) -> bool {
+        for item in self.flights {
+            if item.used && item.packet.kind() != MOTION { return true; }
+        }
+        return false;
+    }
+
+    fn queue(inout self, inout clock: Clock, f: Flight, delay: u64) {
+        for i in 0usize..FLIGHTS {
+            if !self.flights[i].used {
+                self.flights[i] = f;
+                self.occupied += 1usize;
+                clock.arm(FIRST_FLIGHT + i, delay);
+                return;
+            }
+        }
+        self.overflow += 1u64;
+    }
+
+    pub fn launch(inout self, inout clock: Clock, packet: Packet, channel: usize, processing: u64, dbm: u8) {
+        let start = clock.now + processing + RAMP_US;
+        let end = start + FRAME_US;
+        let reply = packet.kind() == ACK || packet.kind() == CHALLENGE;
+        let cfg = self.faults;
+        var f = Flight {
+            used: true, packet: packet, downlink: reply, channel: channel,
+            start: start, end: end, ..default
+        };
+        self.frames += 1u64;
+        let side = packet.peer() as usize;
+        if side < 2 {
+            let minimum = if reply { cfg.downlink_min_dbm[side] } else { cfg.uplink_min_dbm[side] };
+            if dbm < minimum { f.lost = true; }
+        }
+        if self.occupied != 0 {
+            for i in 0usize..FLIGHTS {
+                if !self.flights[i].used || self.flights[i].duplicate || self.flights[i].channel != channel { continue; }
+                if start < self.flights[i].end && self.flights[i].start < end {
+                    self.collisions += 1u64;
+                    self.flights[i].lost = true;
+                    f.lost = true;
+                }
+            }
+        }
+        if cfg.burst != 0 {
+            self.faults.burst -= 1u32;
+            f.lost = true;
+        }
+        if cfg.blackout || self.blocked(channel) || self.chance(if reply { cfg.ack_loss } else { cfg.loss }) {
+            f.lost = true;
+        }
+        if !f.lost && self.chance(cfg.corrupt) {
+            let index = (self.rng.next_u64() % 32u64) as usize;
+            f.packet.bytes[index] ^= 1u8;
+            self.corrupted += 1u64;
+        }
+        var delay = end - clock.now + (cfg.latency as u64);
+        if cfg.jitter != 0 { delay += self.rng.next_u64() % (1u64 + cfg.jitter as u64); }
+        if self.chance(cfg.reorder) {
+            delay += 4000u64;
+            self.reordered += 1u64;
+        }
+        self.queue(inout clock, f, delay);
+    }
+
+    pub fn arrive(inout self, inout clock: Clock, slot: usize) -> Option[Flight] {
+        let i = slot - FIRST_FLIGHT;
+        let f = self.flights[i];
+        if !f.used { return None; }
+        self.flights[i].used = false;
+        self.occupied -= 1usize;
+        if f.lost || self.faults.blackout || self.blocked(f.channel) {
+            self.lost += 1u64;
+            return None;
+        }
+        let rate = self.faults.duplicate;
+        if !f.duplicate && self.chance(rate) {
+            var copy = f;
+            copy.duplicate = true;
+            self.queue(inout clock, copy, 1200);
+            self.duplicates += 1u64;
+        }
+        return Some(f);
+    }
+}

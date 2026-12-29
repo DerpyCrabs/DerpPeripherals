@@ -1,0 +1,91 @@
+// Linux event codes indexed by HID Keyboard usage. Expose only usages
+// present on Slimboard. Source: linux/input-event-codes.h.
+import hid.{Report};
+import simulation.{Host, HISTORY};
+
+pub const KEYS: [u8; 83] = [
+    0, 0, 0, 0,
+    // A .. Z
+    30, 48, 46, 32, 18, 33, 34, 35, 23, 36, 37, 38, 50,
+    49, 24, 25, 16, 19, 31, 20, 22, 47, 17, 45, 21, 44,
+    // 1 .. 0 and punctuation
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11,
+    28, 1, 14, 15, 57, 12, 13, 26, 27, 43, 0, 39, 40, 41, 51, 52, 53, 0,
+    // F1 .. F12, Print, navigation and arrows
+    59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88, 99, 0, 0,
+    110, 102, 104, 111, 107, 109, 106, 105, 108, 103,
+];
+pub const MODS: [u8; 8] = [29, 42, 56, 125, 97, 54, 100, 126];
+pub const MEDIA: [u8; 5] = [163, 165, 164, 115, 114];
+pub const SYN: u32 = 0u32;
+pub const KEY: u32 = 1u32;
+
+fn bit(mask: u8, i: usize) -> bool { return (mask & (1u8 << (i as u32))) != 0; }
+
+// Keep a copy of the exact host state. Release keys before releasing their
+// modifiers, press modifiers before dependent keys, then commit one frame.
+pub struct Relay {
+    pub last: Report,
+    pub next: u64,
+    pub blocked: bool,
+}
+
+impl Relay {
+    pub fn new() -> Relay { return Relay { last: Report.empty(), next: 0, blocked: false }; }
+
+    fn emit[linear Sink](inout self, inout sink: Sink, r: Report) -> bool can(Sink.post) {
+        if self.last == r { return true; }
+        for i in 0usize..83usize {
+            if KEYS[i] != 0 && self.last.down(i as u8) && !r.down(i as u8) {
+                if !sink.post(KEY, KEYS[i], false) { return false; }
+            }
+        }
+        for i in 0usize..5usize {
+            if bit(self.last.media, i) && !bit(r.media, i) && !sink.post(KEY, MEDIA[i], false) { return false; }
+        }
+        for down in [false, true] {
+            for i in 0usize..8usize {
+                if bit(self.last.mods, i) != down && bit(r.mods, i) == down && !sink.post(KEY, MODS[i], down) {
+                    return false;
+                }
+            }
+        }
+        for i in 0usize..83usize {
+            if KEYS[i] != 0 && r.down(i as u8) && !self.last.down(i as u8) {
+                if !sink.post(KEY, KEYS[i], true) { return false; }
+            }
+        }
+        for i in 0usize..5usize {
+            if bit(r.media, i) && !bit(self.last.media, i) && !sink.post(KEY, MEDIA[i], true) { return false; }
+        }
+        if !sink.post(SYN, 0, false) { return false; }
+        self.last = r;
+        return true;
+    }
+
+    pub fn clear[linear Sink](inout self, inout sink: Sink) -> bool can(Sink.post) {
+        self.blocked = true;
+        return self.emit(inout sink, Report.empty());
+    }
+
+    // Drain every report, including macros shorter than one GUI update.
+    // Never replay stale history into the desktop after losing focus.
+    pub fn update[linear Sink](inout self, inout sink: Sink, host: Host, active: bool, idle: bool) -> bool can(Sink.post) {
+        if !active || !host.connected || self.next > host.count || host.count - self.next > HISTORY as u64 {
+            self.next = host.count;
+            return self.clear(inout sink);
+        }
+        if self.blocked {
+            self.next = host.count;
+            if idle && host.last == Report.empty() { self.blocked = false; }
+            return true;
+        }
+        while self.next < host.count {
+            let item = host.at(self.next) ?? return false;
+            if !self.emit(inout sink, item.value) { return false; }
+            self.next += 1u64;
+        }
+        // Unplug and reset clear host.last immediately without an emission.
+        return self.emit(inout sink, host.last);
+    }
+}

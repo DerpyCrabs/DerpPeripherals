@@ -1,0 +1,81 @@
+// Small Linux CLI for reading DerpPeripherals Dongle HID Feature Reports 3, 4, and optional 6.
+
+import std.alloc.str.{StrBuf};
+import std.linux.args.{arg_eq, arg_to_strbuf, count};
+import std.linux.fd.{Output};
+import std.linux.ffi.{append_errno_str};
+import std.linux.fs.{eprintln, println};
+import hidraw.{HidrawDevice};
+import report.{DiagError, MAX_STACK_BYTES, format_report, read_diagnostic, validate_hidraw_path};
+
+fn usage() -> i32 can(Block) {
+    eprintln("usage: diagnostics /dev/hidrawN");
+    return 2i32;
+}
+
+fn print_error(err: DiagError) can(Alloc, Ffi, Block) {
+    var msg = StrBuf.new();
+    defer (move msg).dispose();
+    let ok = match err {
+        DiagError.OsError(code) => {
+            msg.append("error: OS error ");
+            msg.write_i64(code as i64);
+            msg.append(": ");
+            let _ = append_errno_str(code, inout msg);
+            msg.append("\n");
+            msg.check_failed() == Ok(())
+        },
+        DiagError.WrongBus(bus) => fmt_into(inout msg, "error: expected USB HID device (bustype 0x03), got 0x{:02x}\n", bus) == Ok(()),
+        DiagError.WrongVidPid(vid, pid) => fmt_into(inout msg, "error: unexpected VID:PID {:04x}:{:04x} (expected 1209:0001)\n", vid, pid) == Ok(()),
+        DiagError.WrongProductName => {
+            msg.append("error: device product name does not match DerpPeripherals Dongle\n");
+            msg.check_failed() == Ok(())
+        },
+        DiagError.MissingDiagnosticDescriptor => {
+            msg.append("error: HID report descriptor lacks vendor Feature reports ID 3 (36 bytes) and ID 4 (4 bytes)\n");
+            msg.check_failed() == Ok(())
+        },
+        DiagError.ShortFeatureReport(expected, got) => fmt_into(inout msg, "error: expected {}-byte feature report response, got {} bytes\n", expected, got) == Ok(()),
+        DiagError.WrongReportId(expected, got) => fmt_into(inout msg, "error: expected report ID {}, got {}\n", expected, got) == Ok(()),
+        DiagError.InvalidPayloadLength(expected, got) => fmt_into(inout msg, "error: expected {}-byte payload, got {} bytes\n", expected, got) == Ok(()),
+        DiagError.UnsupportedVersion(v) => fmt_into(inout msg, "error: unsupported diagnostic report version {}\n", v) == Ok(()),
+        DiagError.StackUsedOutOfRange(used) => fmt_into(inout msg, "error: stack_used {} exceeds {}-byte stack limit\n", used, MAX_STACK_BYTES) == Ok(()),
+        DiagError.InvalidHalvesReport => {
+            msg.append("error: invalid per-half diagnostic report payload\n");
+            msg.check_failed() == Ok(())
+        },
+    };
+    if ok {
+        if let Ok(slice) = msg.completed() {
+            let _ = Output.Stderr.write_all(slice);
+        }
+    } else {
+        eprintln("error: out of memory while formatting diagnostic error");
+    }
+}
+
+fn main() -> i32 can(Alloc, Ffi, Block) {
+    if count() != 2 { return usage(); }
+    if arg_eq(1, "--help") || arg_eq(1, "-h") {
+        println("usage: bun run diagnostics [--sudo | /dev/hidrawN]");
+        println("Read the dongle counters, last reset flags, stack usage, and optional per-half diagnostics. No keyboard events are read.");
+        return 0;
+    }
+    let path = try arg_to_strbuf(1) else |err| return usage();
+    defer (move path).dispose();
+
+    if !validate_hidraw_path(path.as_slice()) {
+        eprintln("error: argument must be an explicit /dev/hidrawN device path");
+        return 2i32;
+    }
+
+    var dev = try HidrawDevice.open_readonly(path.as_slice()) else |err| { print_error(err); return 1; };
+    defer (move dev).close();
+    let report = try read_diagnostic(inout dev) else |err| { print_error(err); return 1; };
+
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try format_report(report, inout out) else |e| { eprintln("out of memory"); return 1; };
+    try Output.Stdout.write_all(out.as_slice()) else |e| return 1;
+    return 0;
+}

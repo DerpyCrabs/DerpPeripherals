@@ -1,0 +1,60 @@
+// Expected usages for five physical cross-hand gestures. Keep the oracle
+// independent of the keymap resolver, including the shifted 1 on layer 2.
+import simulation.{Simulation};
+import matrix.{side_of};
+import hid.{Report};
+
+pub const PREFIXES: [usize; 5] = [24usize, 40usize, 38usize, 39usize, 41usize];
+
+fn expected(prefix: usize) -> Report {
+    var report = Report.empty();
+    match prefix {
+        24 => { report.add(12, 1); }  // Ctrl + I
+        40 => { report.add(20, 2); }  // Shift + Q
+        38 => { report.add(37, 0); }  // MO(1) + I gives 8
+        39 => { report.add(30, 2); }  // MO(2) + Q gives !
+        41 => { report.add(20, 8); }  // Super + Q
+        _ => {}
+    }
+    return report;
+}
+
+pub fn prime(inout s: Simulation, warm: usize) can(Panic) {
+    for pos in [1usize, 8usize] {
+        if warm & (1usize << (side_of(pos) as u32)) != 0 {
+            s.key(pos, true);
+            s.after(33000);
+            s.key(pos, false);
+            s.after(33000);
+        }
+    }
+}
+
+pub fn shortcut(inout s: Simulation, prefix: usize, lead: u64) -> bool can(Panic) {
+    let n = s.host.count;
+    let letter = if side_of(prefix) == 0 { 8usize } else { 1usize };
+    s.key(prefix, true);
+    s.after(lead);
+    s.key(letter, true);
+    s.after(25000);
+    s.key(letter, false);
+    s.after(11000);
+    s.key(prefix, false);
+    s.after(80000);
+
+    // Check the whole HID stream. A transient unmodified character before
+    // the correct shortcut is a real keystroke at the OS boundary.
+    let target = expected(prefix);
+    var strokes = 0usize;
+    for i in n..s.host.count {
+        let r = s.host.at(i) ?? return false;
+        if r.value.keys != [0u8; 14] {
+            if r.value != target { return false; }
+            strokes += 1usize;
+        } else if r.value.media != 0 || (r.value.mods != 0 && r.value.mods != target.mods) {
+            return false;
+        }
+    }
+    return strokes == 1 && s.host.last == Report.empty() && s.hub.keys.layers == 1
+        && s.hub.keys.masks == [0u32; 2] && s.halves[0].sleeping() && s.halves[1].sleeping();
+}

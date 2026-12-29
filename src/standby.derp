@@ -1,0 +1,97 @@
+// Receiver policy during USB suspend. No extra scheduling in the normal
+// typing path. The crystal stays available for TinyUSB's Nordic DCD.
+import timebase.{remaining, earlier, NEVER};
+
+// 80 windows/s. Cover the longest initial retry interval (2370 us),
+// cached launch, ramp, preamble, packet and RTC quantization in one slot.
+pub const PERIOD: u32 = 12500u32;
+pub const LISTEN: u32 = 2800u32;
+pub const BURST: u32 = 24000u32;
+pub const COOLDOWN: u32 = 1000000u32;
+pub const KEEP_US: u32 = 120000u32;
+
+pub struct Standby {
+    pub active: bool = false,
+    pub permitted: bool = false,
+    pub requested: bool = false,
+    start: u32 = 0u32,
+    credit: bool = true,
+    extended: bool = false,
+    burst_at: u32 = 0u32,
+    keep: bool = false,
+    wake_at: u32 = 0u32,
+    overflows: u32 = 0u32,
+}
+
+impl Standby {
+    pub fn new() -> Standby { return Standby { ..default }; }
+
+    pub fn begin(now: u32, permit: bool, clean: bool, overflows: u32) -> Standby {
+        return Standby { active: true, permitted: permit, start: now, keep: clean, overflows: overflows, ..default };
+    }
+
+    pub fn advance(inout self, now: u32) {
+        if self.extended && remaining(now, self.burst_at, BURST) == 0 { self.extended = false; }
+        if !self.credit && remaining(now, self.burst_at, COOLDOWN) == 0 { self.credit = true; }
+        if self.requested && self.keep && remaining(now, self.wake_at, KEEP_US) == 0 { self.keep = false; }
+    }
+
+    // Only authenticated keyboard traffic can extend a receive window.
+    // Even a stream of valid packets cannot turn on continuous listening.
+    pub fn heard(inout self, now: u32) {
+        if !self.active || !self.permitted || !self.credit { return; }
+        self.credit = false;
+        self.extended = true;
+        self.burst_at = now;
+    }
+
+    pub fn listening(self, now: u32) -> bool {
+        if !self.active { return true; }
+        return self.permitted && (self.extended || (now -% self.start) % PERIOD < LISTEN);
+    }
+
+    // The preamble must also fit. A packet already in the receiver at the
+    // instant of suspend can finish in the first window.
+    pub fn covers(self, now: u32, airtime: u32) -> bool {
+        if !self.active { return true; }
+        if !self.permitted { return false; }
+        if self.extended { return true; }
+        let phase = (now -% self.start) % PERIOD;
+        return phase < LISTEN && (phase >= airtime || now -% self.start < LISTEN);
+    }
+
+    pub fn delay(self, now: u32) -> u32 {
+        if !self.active || !self.permitted { return NEVER; }
+        let phase = (now -% self.start) % PERIOD;
+        let edge = if self.extended { remaining(now, self.burst_at, BURST) }
+            else if phase < LISTEN { LISTEN - phase } else { PERIOD - phase };
+        return earlier(edge, self.deadline(now));
+    }
+
+    // Simulation can skip unused receive slots, but must retire the
+    // bounded burst and the wake queue even over a counter wrap.
+    pub fn deadline(self, now: u32) -> u32 {
+        var next = NEVER;
+        if self.extended { next = remaining(now, self.burst_at, BURST); }
+        else if !self.credit { next = remaining(now, self.burst_at, COOLDOWN); }
+        if self.requested && self.keep { next = earlier(next, remaining(now, self.wake_at, KEEP_US)); }
+        return next;
+    }
+
+    pub fn request(inout self, now: u32, pressed: bool, queued: bool) -> bool {
+        if !self.active || !self.permitted || self.requested { return false; }
+        // Never replay reports left over from before a qualified wake.
+        if !pressed {
+            if queued { self.keep = false; }
+            return false;
+        }
+        self.requested = true;
+        self.wake_at = now;
+        return true;
+    }
+
+    pub fn retain(self, now: u32, overflows: u32) -> bool {
+        return self.active && self.requested && self.keep && self.overflows == overflows
+            && remaining(now, self.wake_at, KEEP_US) != 0;
+    }
+}

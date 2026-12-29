@@ -1,0 +1,103 @@
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{println};
+import simulation.{Simulation};
+import air.{Faults};
+import energy.{Meter, Profile};
+import calibration.{describe};
+
+pub const HOUR: u64 = 3600000000u64;
+pub const DAY: u64 = 86400000000u64;
+
+// Unit conversions use floating point only in the hosted reporting layer.
+pub fn day_mah(m: Meter, p: Profile) -> f64 {
+    return m.average_ua(p) * 24.0f64 / 1000.0f64;
+}
+
+fn output(name: Slice[u8], side: Slice[u8], m: Meter, p: Profile, capacity: u64) can(Alloc, Block, Panic) {
+    var row = StrBuf.new();
+    defer (move row).dispose();
+    try fmt_into(inout row, "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},",
+        name, side, m.elapsed / HOUR, m.wakeups, m.scans, m.attempts, m.retries,
+        m.active, m.sleep(), m.system_off, m.tx, m.boost, m.rx, m.scan, m.peripheral) else |e| panic("cannot format energy row");
+    try fmt_into(inout row, "{},{},", m.crystal, m.crystal_idle) else |e| panic("cannot format energy row");
+    try fmt_into(inout row, "{},{},{},", m.rng, m.rng_runs, m.rng_irqs) else |e| panic("cannot format energy row");
+    try row.push_f64_fixed(m.average_ua(p), 3) else |e| panic("cannot format energy row");
+    row.append(",");
+    let daily = day_mah(m, p);
+    try row.push_f64_fixed(daily, 5) else |e| panic("cannot format energy row");
+    row.append(",");
+    if daily > 0.0f64 { try row.push_f64_fixed((capacity as f64) / daily, 1) else |e| panic("cannot format energy row"); }
+    else { row.append("n/a"); }
+    try fmt_into(inout row, ",{},{}", m.peak, m.samples) else |e| panic("cannot format energy row");
+    let text = try row.completed() else |e| panic("cannot format energy row");
+    println(text);
+}
+
+fn type_key(inout s: Simulation, pos: usize, held: u64, period: u64) can(Panic) {
+    s.key(pos, true);
+    s.after(held);
+    s.key(pos, false);
+    s.after(period - held);
+}
+
+fn workday(inout s: Simulation) can(Panic) {
+    // Five 65 ms key presses in a one-second burst every four seconds for 8 h.
+    let keys = [1usize, 8usize, 16usize, 7usize, 37usize, 9usize, 4usize, 10usize, 2usize, 40usize];
+    for burst in 0usize..7200usize {
+        for k in 0usize..5usize {
+            let i = k + (burst % 2usize) * 5usize;
+            type_key(inout s, keys[i], 65000, 200000);
+        }
+        s.after(3000000);
+    }
+}
+
+pub fn gaming(inout s: Simulation, steps: usize) can(Panic) {
+    s.key(2, true);
+    for i in 0usize..steps {
+        type_key(inout s, if i % 2usize == 0 { 13usize } else { 15usize }, 150000, 500000);
+    }
+    s.key(2, false);
+}
+
+fn exercise(inout s: Simulation, which: usize) -> Slice[u8] can(Panic) {
+    if which == 0 { workday(inout s); return "workday"; }
+    if which == 1 {
+        for i in 0usize..151200usize {
+            type_key(inout s, if i % 2usize == 0 { 3usize } else { 6usize }, 63000, 142857);
+        }
+        return "intensive";
+    }
+    if which == 2 {
+        gaming(inout s, 21600);
+        return "gaming";
+    }
+    if which == 3 { return "idle"; }
+    if which == 4 { return "night"; }
+    if which == 5 {
+        s.air.faults = Faults { loss: 2000, ack_loss: 2000, jitter: 100, ..default };
+        workday(inout s);
+        return "poor_link";
+    }
+    s.power(2, false);
+    workday(inout s);
+    return "no_dongle";
+}
+
+pub fn energy_report(seed: u64, capacity: u64, profile: Profile) can(Alloc, Block, Panic) {
+    var header = StrBuf.new();
+    defer (move header).dispose();
+    try fmt_into(inout header, "# model seed={} capacity_mAh={}", seed, capacity) else |e| panic("cannot write header");
+    if !describe(profile, inout header, false) { panic("cannot write profile"); }
+    let text = try header.completed() else |e| panic("cannot write header");
+    println(text);
+    println("scenario,side,hours,gpio_wakes,scans,tx_count,retries,cpu_us,on_sleep_us,off_us,tx_us,tx_boost_us,rx_ack_us,scan_us,peripheral_us,hfxo_us,hfxo_idle_us,rng_us,rng_runs,rng_irqs,mean_uA,mAh_per_day,days,tx_peak_us,adc_samples");
+    for which in 0usize..7usize {
+        var s = Simulation.new(seed);
+        s.profile = profile;
+        let name = exercise(inout s, which);
+        s.until(if which == 4 { 8u64 * HOUR } else { DAY });
+        output(name, "left", s.halves[0].meter, profile, capacity);
+        output(name, "right", s.halves[1].meter, profile, capacity);
+    }
+}

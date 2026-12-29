@@ -1,0 +1,292 @@
+import layout.{
+    Binding,
+    Geometry,
+    NONE,
+    TRANS,
+    KEY,
+    MEDIA,
+    MOMENTARY,
+    MO_TOG,
+    WIN_ONCE,
+    MACRO,
+    BOOT,
+    CLEAR,
+    LAYER_COUNT,
+    KEY_COUNT,
+    binding,
+    geometry,
+    legend,
+};
+
+fn eq_slice(a: Slice[u8], b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    var i: usize = 0usize;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i = i + 1usize;
+    }
+    return true;
+}
+
+fn check_binding(layer: usize, pos: usize, kind: u8, code: u8, mods: u8) can(Panic) {
+    let b = binding(layer, pos);
+    assert_eq(b.kind, kind);
+    assert_eq(b.code, code);
+    assert_eq(b.mods, mods);
+}
+
+@test
+fn test_kind_constants() {
+    assert_eq(NONE, 0u8);
+    assert_eq(TRANS, 1u8);
+    assert_eq(KEY, 2u8);
+    assert_eq(MEDIA, 3u8);
+    assert_eq(MOMENTARY, 4u8);
+    assert_eq(MO_TOG, 5u8);
+    assert_eq(WIN_ONCE, 6u8);
+    assert_eq(MACRO, 7u8);
+    assert_eq(BOOT, 8u8);
+    assert_eq(CLEAR, 9u8);
+    assert_eq(LAYER_COUNT, 5usize);
+    assert_eq(KEY_COUNT, 42usize);
+}
+
+@test
+fn test_layer_0_default() can(Panic) {
+    check_binding(0usize, 0usize, KEY, 0x29u8, 0u8);       // ESC
+    check_binding(0usize, 1usize, KEY, 0x14u8, 0u8);       // Q
+    check_binding(0usize, 11usize, KEY, 0x2au8, 0u8);      // BSPC
+    check_binding(0usize, 12usize, KEY, 0x2bu8, 0u8);      // TAB
+    check_binding(0usize, 13usize, KEY, 0x04u8, 0u8);      // A
+    check_binding(0usize, 22usize, KEY, 0x33u8, 0u8);      // SEMI
+    check_binding(0usize, 23usize, KEY, 0x28u8, 0u8);      // RET
+    check_binding(0usize, 24usize, KEY, 0u8, 0x01u8);      // LCTRL
+    check_binding(0usize, 35usize, KEY, 0u8, 0x04u8);      // LALT
+    check_binding(0usize, 36usize, KEY, 0u8, 0x01u8);      // LCTRL
+    check_binding(0usize, 37usize, KEY, 0x2cu8, 0u8);      // SPACE
+    check_binding(0usize, 38usize, MOMENTARY, 1u8, 0u8);   // &mo 1
+    check_binding(0usize, 39usize, MOMENTARY, 2u8, 0u8);   // &mo 2
+    check_binding(0usize, 40usize, KEY, 0u8, 0x02u8);      // LSHFT
+    check_binding(0usize, 41usize, KEY, 0u8, 0x08u8);      // LGUI
+}
+
+@test
+fn test_layer_1_left() can(Panic) {
+    check_binding(1usize, 0usize, NONE, 0u8, 0u8);
+    check_binding(1usize, 1usize, KEY, 0x1eu8, 0u8);       // N1
+    check_binding(1usize, 10usize, KEY, 0x27u8, 0u8);      // N0
+    check_binding(1usize, 12usize, MO_TOG, 4u8, 0u8);      // MO_TOG(4)
+    check_binding(1usize, 13usize, TRANS, 0u8, 0u8);       // &trans
+    check_binding(1usize, 17usize, MEDIA, 0xe9u8, 0u8);    // C_VOL_UP
+    check_binding(1usize, 22usize, KEY, 0x46u8, 0u8);      // PSCRN
+    check_binding(1usize, 26usize, MEDIA, 0xb6u8, 0u8);    // C_PREV
+    check_binding(1usize, 27usize, MEDIA, 0xcdu8, 0u8);    // C_PP
+    check_binding(1usize, 28usize, MEDIA, 0xb5u8, 0u8);    // C_NEXT
+    check_binding(1usize, 29usize, MEDIA, 0xeau8, 0u8);    // C_VOL_DN
+    check_binding(1usize, 34usize, KEY, 0x31u8, 0x02u8);   // PIPE (Shift + BSLH)
+    check_binding(1usize, 39usize, MOMENTARY, 3u8, 0u8);   // &mo 3
+}
+
+@test
+fn test_layer_2_right() can(Panic) {
+    check_binding(2usize, 1usize, KEY, 0x1eu8, 0x02u8);    // EXCL
+    check_binding(2usize, 10usize, KEY, 0x27u8, 0x02u8);   // RPAR
+    check_binding(2usize, 14usize, KEY, 0x35u8, 0x02u8);   // TILDE
+    check_binding(2usize, 15usize, KEY, 0x2du8, 0x02u8);   // UNDER
+    check_binding(2usize, 16usize, KEY, 0x2eu8, 0x02u8);   // PLUS
+    check_binding(2usize, 19usize, KEY, 0x2fu8, 0x02u8);   // LBRC
+    check_binding(2usize, 20usize, KEY, 0x34u8, 0x02u8);   // DQT
+    check_binding(2usize, 21usize, KEY, 0x30u8, 0x02u8);   // RBRC
+    check_binding(2usize, 22usize, MACRO, 0x46u8, 0x01u8); // ctrl_prtsc (LC(PSCRN))
+    check_binding(2usize, 31usize, KEY, 0x4cu8, 0u8);      // DEL
+    check_binding(2usize, 34usize, KEY, 0x31u8, 0u8);      // BSLH
+    check_binding(2usize, 38usize, MOMENTARY, 3u8, 0u8);   // &mo 3
+}
+
+@test
+fn test_layer_3_function() can(Panic) {
+    var i: usize = 0usize;
+    while i < 12usize {
+        check_binding(3usize, i, KEY, (0x3au8 + (i as u8)), 0u8);
+        i = i + 1usize;
+    }
+    check_binding(3usize, 19usize, KEY, 0x50u8, 0u8);      // LEFT
+    check_binding(3usize, 20usize, KEY, 0x51u8, 0u8);      // DOWN
+    check_binding(3usize, 21usize, KEY, 0x52u8, 0u8);      // UP
+    check_binding(3usize, 22usize, KEY, 0x4fu8, 0u8);      // RIGHT
+    check_binding(3usize, 35usize, CLEAR, 0u8, 0u8);       // &bt BT_CLR
+    check_binding(3usize, 36usize, BOOT, 0u8, 0u8);        // &bootloader (left)
+    check_binding(3usize, 41usize, BOOT, 0u8, 0u8);        // &bootloader (right)
+}
+
+@test
+fn test_layer_4_win_once() can(Panic) {
+    check_binding(4usize, 0usize, WIN_ONCE, 0x1au8, 0x08u8);  // LG(W)
+    check_binding(4usize, 1usize, WIN_ONCE, 0x1eu8, 0x08u8);  // LG(N1)
+    check_binding(4usize, 5usize, WIN_ONCE, 0x22u8, 0x08u8);  // LG(N5)
+    check_binding(4usize, 6usize, TRANS, 0u8, 0u8);           // right half trans
+    check_binding(4usize, 12usize, MO_TOG, 4u8, 0u8);         // MO_TOG(4)
+    check_binding(4usize, 14usize, WIN_ONCE, 0x50u8, 0x08u8); // LG(LEFT)
+    check_binding(4usize, 15usize, WIN_ONCE, 0x4fu8, 0x08u8); // LG(RIGHT)
+    check_binding(4usize, 17usize, WIN_ONCE, 0x09u8, 0x0cu8); // LA(LG(F))
+    check_binding(4usize, 25usize, WIN_ONCE, 0x4au8, 0x08u8); // LG(HOME)
+    check_binding(4usize, 29usize, WIN_ONCE, 0x0fu8, 0x08u8); // LG(L)
+    check_binding(4usize, 37usize, KEY, 0u8, 0x02u8);         // LSHFT
+    check_binding(4usize, 41usize, TRANS, 0u8, 0u8);
+}
+
+@test
+fn test_binding_out_of_bounds_returns_none() can(Panic) {
+    check_binding(5usize, 0usize, NONE, 0u8, 0u8);
+    check_binding(0usize, 42usize, NONE, 0u8, 0u8);
+    check_binding(99usize, 99usize, NONE, 0u8, 0u8);
+}
+
+@test
+fn test_all_210_bindings_accounting() {
+    var count_none: usize = 0usize;
+    var count_trans: usize = 0usize;
+    var count_key: usize = 0usize;
+    var count_media: usize = 0usize;
+    var count_mo: usize = 0usize;
+    var count_motog: usize = 0usize;
+    var count_win: usize = 0usize;
+    var count_macro: usize = 0usize;
+    var count_boot: usize = 0usize;
+    var count_clear: usize = 0usize;
+
+    var l: usize = 0usize;
+    while l < LAYER_COUNT {
+        var p: usize = 0usize;
+        while p < KEY_COUNT {
+            let b = binding(l, p);
+            if b.kind == NONE { count_none = count_none + 1usize; }
+            else if b.kind == TRANS { count_trans = count_trans + 1usize; }
+            else if b.kind == KEY { count_key = count_key + 1usize; }
+            else if b.kind == MEDIA { count_media = count_media + 1usize; }
+            else if b.kind == MOMENTARY { count_mo = count_mo + 1usize; }
+            else if b.kind == MO_TOG { count_motog = count_motog + 1usize; }
+            else if b.kind == WIN_ONCE { count_win = count_win + 1usize; }
+            else if b.kind == MACRO { count_macro = count_macro + 1usize; }
+            else if b.kind == BOOT { count_boot = count_boot + 1usize; }
+            else if b.kind == CLEAR { count_clear = count_clear + 1usize; }
+            else { assert(false); }
+            p = p + 1usize;
+        }
+        l = l + 1usize;
+    }
+
+    assert_eq(count_none, 40usize);
+    assert_eq(count_trans, 41usize);
+    assert_eq(count_key, 98usize);
+    assert_eq(count_media, 5usize);
+    assert_eq(count_mo, 4usize);
+    assert_eq(count_motog, 2usize);
+    assert_eq(count_win, 16usize);
+    assert_eq(count_macro, 1usize);
+    assert_eq(count_boot, 2usize);
+    assert_eq(count_clear, 1usize);
+    assert_eq(
+        count_none + count_trans + count_key + count_media + count_mo +
+        count_motog + count_win + count_macro + count_boot + count_clear,
+        210usize,
+    );
+}
+
+@test
+fn test_geometry() {
+    let g0 = geometry(0usize);
+    assert_eq(g0.w, 100i32);
+    assert_eq(g0.h, 100i32);
+    assert_eq(g0.x, 0i32);
+    assert_eq(g0.y, 37i32);
+    assert_eq(g0.rot, 0i32);
+    assert_eq(g0.rx, 0i32);
+    assert_eq(g0.ry, 0i32);
+
+    let g38 = geometry(38usize);
+    assert_eq(g38.w, 100i32);
+    assert_eq(g38.h, 150i32);
+    assert_eq(g38.x, 548i32);
+    assert_eq(g38.y, 283i32);
+    assert_eq(g38.rot, 2400i32);
+    assert_eq(g38.rx, 548i32);
+    assert_eq(g38.ry, 433i32);
+
+    let g39 = geometry(39usize);
+    assert_eq(g39.w, 100i32);
+    assert_eq(g39.h, 150i32);
+    assert_eq(g39.x, 752i32);
+    assert_eq(g39.y, 283i32);
+    assert_eq(g39.rot, -2400i32);
+    assert_eq(g39.rx, 852i32);
+    assert_eq(g39.ry, 433i32);
+
+    let g40 = geometry(40usize);
+    assert_eq(g40.rot, -1200i32);
+    assert_eq(g40.rx, 950i32);
+    assert_eq(g40.ry, 412i32);
+
+    var p: usize = 0usize;
+    while p < KEY_COUNT {
+        let gp = geometry(p);
+        assert(gp.w > 0i32);
+        assert(gp.h > 0i32);
+        p = p + 1usize;
+    }
+
+    let oob = geometry(42usize);
+    assert_eq(oob.w, 0i32);
+    assert_eq(oob.h, 0i32);
+    assert_eq(oob.x, 0i32);
+    assert_eq(oob.y, 0i32);
+    assert_eq(oob.rot, 0i32);
+    assert_eq(oob.rx, 0i32);
+    assert_eq(oob.ry, 0i32);
+}
+
+@test
+fn test_legends_and_ascii() {
+    assert(eq_slice(legend(0usize, 0usize), "ESC"));
+    assert(eq_slice(legend(0usize, 38usize), "MO1"));
+    assert(eq_slice(legend(1usize, 0usize), ""));
+    assert(eq_slice(legend(1usize, 12usize), "MT4"));
+    assert(eq_slice(legend(1usize, 17usize), "VOL+"));
+    assert(eq_slice(legend(2usize, 20usize), "\""));
+    assert(eq_slice(legend(2usize, 22usize), "C-PSC"));
+    assert(eq_slice(legend(2usize, 34usize), "\\"));
+    assert(eq_slice(legend(3usize, 35usize), "BTCLR"));
+    assert(eq_slice(legend(3usize, 36usize), "BOOT"));
+    assert(eq_slice(legend(4usize, 0usize), "G-W"));
+    assert(eq_slice(legend(4usize, 17usize), "AG-F"));
+    assert(eq_slice(legend(4usize, 6usize), "TRNS"));
+    assert(eq_slice(legend(5usize, 0usize), ""));
+    assert(eq_slice(legend(0usize, 42usize), ""));
+
+    var l: usize = 0usize;
+    while l < LAYER_COUNT {
+        var p: usize = 0usize;
+        while p < KEY_COUNT {
+            let b = binding(l, p);
+            let s = legend(l, p);
+            if b.kind == NONE {
+                assert_eq(s.len(), 0usize);
+            } else {
+                assert(s.len() > 0usize);
+                assert(s.len() <= 6usize);
+            }
+            var i: usize = 0usize;
+            while i < s.len() {
+                assert(s[i] >= 0x20u8);
+                assert(s[i] <= 0x7eu8);
+                i = i + 1usize;
+            }
+            p = p + 1usize;
+        }
+        l = l + 1usize;
+    }
+}

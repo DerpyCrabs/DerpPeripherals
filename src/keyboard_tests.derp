@@ -1,0 +1,298 @@
+import keyboard.{Keyboard, TAP_US};
+import layout.{COMBO_US, HOLD_US};
+import hid.{Report, Output, CAPACITY};
+import matrix.{side_of, position};
+import timebase.{NEVER};
+
+fn send(inout k: Keyboard, pos: usize, down: bool, now: u32) can(Panic) {
+    let side = side_of(pos);
+    for i in 0usize..21usize {
+        if position(side, i) == pos {
+            let bit = 1u32 << (i as u32);
+            let before = k.masks[side];
+            k.snapshot(side, if down { before | bit } else { before & ~bit }, now);
+            return;
+        }
+    }
+    assert(false);
+}
+
+fn win(inout k: Keyboard) can(Panic) {
+    send(inout k, 38, true, 0);
+    send(inout k, 12, true, 10);
+    send(inout k, 12, false, 50000);
+    send(inout k, 38, false, 60000);
+    assert(k.layer() == 4 && k.usb.count == 0);
+}
+
+@test
+fn both_ctrl_and_consumer() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 24, true, 0);
+    send(inout k, 36, true, 10);
+    send(inout k, 24, false, 20);
+    assert(k.usb.current.mods == 1 && k.usb.count == 1);
+    send(inout k, 37, true, 30);
+    assert(k.usb.current.down(44));
+    send(inout k, 37, false, 40);
+    send(inout k, 36, false, 50);
+    assert(k.usb.current == Report.empty());
+    send(inout k, 38, true, 60);
+    send(inout k, 17, true, 70);
+    send(inout k, 29, true, 80);
+    assert(k.usb.current.media == 24);
+    send(inout k, 38, false, 90);
+    send(inout k, 17, false, 100);
+    assert(k.usb.current.media == 16);
+    send(inout k, 29, false, 110);
+    assert(k.usb.current == Report.empty());
+}
+
+@test
+fn momentary_layers_remember_press_binding() can(Panic) {
+    for first in 38usize..40usize {
+        let other = 77usize - first;
+        var k = Keyboard.new();
+        send(inout k, first, true, 0);
+        assert(k.layer() == first - 37usize);
+        send(inout k, other, true, 1);
+        assert(k.layer() == 3);
+        send(inout k, 1, true, 2);
+        assert(k.usb.current.down(59));
+        send(inout k, other, false, 3);
+        assert(k.layer() == first - 37usize);
+        send(inout k, first, false, 4);
+        send(inout k, 1, false, 5);
+        assert(k.layer() == 0 && k.usb.current == Report.empty());
+    }
+}
+
+@test
+fn shifted_symbols_and_overlap() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 39, true, 0);
+    send(inout k, 1, true, 1);
+    send(inout k, 2, true, 2);
+    send(inout k, 1, false, 3);
+    assert(k.usb.current.down(31) && k.usb.current.mods == 2);
+    send(inout k, 39, false, 4);
+    send(inout k, 2, false, 5);
+    assert(k.usb.current == Report.empty());
+}
+
+@test
+fn every_combo_on_all_layers() can(Panic) {
+    let codes = [20u8, 19u8, 42u8, 40u8];
+    for layer in 0usize..5usize {
+        for i in 0usize..4usize {
+            for order in 0usize..2usize {
+                var k = Keyboard.new();
+                k.layers = 1u8 | (1u8 << (layer as u32));
+                let a = if order == 0 { 13usize + i } else { 22usize - i };
+                let b = 35usize - a;
+                send(inout k, a, true, 1);
+                assert(k.usb.count == 0 && k.delay(1) == COMBO_US);
+                send(inout k, b, true, COMBO_US);
+                assert(k.usb.count == 1 && k.usb.current.down(codes[i]));
+                send(inout k, a, false, 60000);
+                assert(k.usb.current == Report.empty());
+                send(inout k, b, false, 70000);
+                assert(k.layer() == layer && k.usb.count == 2);
+            }
+        }
+    }
+}
+
+@test
+fn rejoining_modifier_and_combo_partner_share_one_snapshot() can(Panic) {
+    let codes = [20u8, 19u8, 42u8, 40u8];
+    for i in 0usize..4usize {
+        let shift = 1u32 << 19u32;
+        let partner = 1u32 << (10u32 - i as u32);
+        for right_first in [true, false] {
+            var k = Keyboard.new();
+            if right_first { k.snapshot(1, shift | partner, 1000); }
+            send(inout k, 13usize + i, true, 2000);
+            if !right_first { k.snapshot(1, shift | partner, 3000); }
+            let modifier = k.usb.pop() ?? panic("missing Shift");
+            let chord = k.usb.pop() ?? panic("missing combo");
+            assert(modifier.mods == 2 && modifier.keys == Report.empty().keys);
+            var expected = Report.empty();
+            expected.add(codes[i], 2);
+            assert(chord == expected && k.usb.count == 0);
+            k.snapshot(1, 0, 42000);
+            k.snapshot(0, 0, 47000);
+            assert(k.usb.pop() == Some(modifier) && k.usb.pop() == Some(Report.empty()));
+        }
+    }
+}
+
+@test
+fn combo_timeout_and_early_tap() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 16, true, 0);
+    send(inout k, 19, true, COMBO_US);
+    k.advance(100000);
+    assert(k.usb.current.down(9) && k.usb.current.down(13) && !k.usb.current.down(40));
+    k.disconnect(0);
+    assert(k.usb.current.down(13) && !k.usb.current.down(9));
+    k.disconnect(1);
+    send(inout k, 13, true, 100001);
+    send(inout k, 13, false, 100002);
+    assert(k.usb.count == 6 && k.usb.current == Report.empty());
+}
+
+@test
+fn win_arrows_split_release_shift_and_duplicate() can(Panic) {
+    for pos in 14usize..16usize {
+        var k = Keyboard.new();
+        win(inout k);
+        send(inout k, 37, true, 60001);
+        send(inout k, pos, true, 61000);
+        send(inout k, pos, true, 61500);
+        send(inout k, pos, false, 62000);
+        let arrow = if pos == 14 { 80u8 } else { 79u8 };
+        assert(k.usb.current.mods == 10 && k.usb.current.down(arrow) && k.layer() == 0);
+        k.advance(62000u32 + TAP_US);
+        let shift = k.usb.pop() ?? panic("missing shift");
+        let press = k.usb.pop() ?? panic("missing press");
+        let lifted = k.usb.pop() ?? panic("missing usage release");
+        let end = k.usb.pop() ?? panic("missing modifier release");
+        assert(shift.mods == 2 && press.mods == 10 && press.down(arrow));
+        assert(lifted.mods == 10 && !lifted.down(arrow));
+        assert(end == shift && k.usb.count == 0);
+        send(inout k, 37, false, 100000);
+        assert(k.usb.current == Report.empty());
+    }
+}
+
+@test
+fn hold_preferred_and_one_shot_interruption() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 38, true, 0);
+    send(inout k, 12, true, 1);
+    send(inout k, 17, true, 2);
+    assert(k.usb.current.mods == 12 && k.usb.current.down(9));
+    assert(k.layer() == 0);
+    send(inout k, 17, false, 3);
+    send(inout k, 1, true, 4);
+    assert(k.usb.current.mods == 0 && k.usb.current.down(20));
+    k.disconnect(0);
+    assert(k.usb.current == Report.empty() && k.layer() == 0);
+    send(inout k, 38, true, 5);
+    send(inout k, 12, true, 6);
+    k.advance(6u32 + HOLD_US);
+    assert(k.layer() == 4);
+    send(inout k, 12, false, 210000);
+    assert(k.layer() == 1);
+    send(inout k, 38, false, 211000);
+    assert(k.layer() == 0);
+}
+
+@test
+fn delayed_hold_tap_edges_use_switch_time_and_wrap_safely() can(Panic) {
+    let thumb = 1u32 << 20u32;
+    let mt = 1u32 << 6u32;
+    let start = 0xfffe0000u32;
+    for delta in [HOLD_US - 1u32, HOLD_US, HOLD_US + 1u32] {
+        var k = Keyboard.new();
+        k.snapshot(0, thumb, start - 500u32);
+        k.timed_snapshot(0, thumb | mt, start, start +% 23000u32);
+        assert(k.delay(start +% 23000u32) == HOLD_US - 23000u32);
+        k.advance(start +% HOLD_US);
+        assert(k.layer() == 4 && k.delay(start +% HOLD_US) > 0);
+        k.timed_snapshot(0, thumb, start +% delta, start +% delta +% 31000u32);
+        k.snapshot(0, 0, start +% delta +% 40000u32);
+        assert(k.layer() == if delta < HOLD_US { 4usize } else { 0usize });
+        assert(k.delay(start +% delta +% 40000u32) == NEVER);
+        k.disconnect(0);
+        assert(k.layer() == 0);
+    }
+    // At a full device-clock lap the early-release exception has expired.
+    var held = Keyboard.new();
+    held.snapshot(0, thumb | mt, 0);
+    held.advance(HOLD_US + 500000u32);
+    assert(held.layer() == 4 && held.delay(HOLD_US + 500000u32) == NEVER);
+    held.snapshot(0, 0, 1000);
+    assert(held.layer() == 0);
+}
+
+@test
+fn toggle_cancel_and_link_loss_is_not_a_tap() can(Panic) {
+    var k = Keyboard.new();
+    win(inout k);
+    send(inout k, 12, true, 60100);
+    send(inout k, 12, false, 60200);
+    assert(k.layer() == 0);
+    send(inout k, 38, true, 70000);
+    send(inout k, 12, true, 71000);
+    k.disconnect(0);
+    assert(k.layer() == 0 && k.delay(72000) == NEVER);
+    send(inout k, 13, true, 80000);
+    k.disconnect(0);
+    k.advance(180000);
+    assert(k.usb.count == 0);
+}
+
+@test
+fn function_service_actions_and_screenshot() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 39, true, 0);
+    send(inout k, 22, true, 100);
+    send(inout k, 22, false, 200);
+    assert(k.usb.current.mods == 1 && k.usb.current.down(70));
+    k.advance(40000);
+    assert(k.usb.count == 3 && k.usb.current == Report.empty());
+    send(inout k, 38, true, 41000);
+    send(inout k, 36, true, 42000);
+    assert(k.boot_request == 1);
+    send(inout k, 41, true, 43000);
+    assert(k.boot_request == 3);
+    send(inout k, 35, true, 44000);
+    assert(k.clear_request);
+}
+
+@test
+fn hid_rollover_backpressure_and_snapshot() can(Panic) {
+    var q = Output.new();
+    var r = Report.empty();
+    for code in 4usize..11usize { r.add(code as u8, 2); }
+    let boot = r.boot();
+    let nkro = r.keyboard();
+    assert(boot[0] == 2 && boot[1] == 0 && boot[2] == 1 && boot[7] == 1);
+    assert(nkro[0] == 2 && nkro[1] == 240 && nkro[2] == 7);
+    for i in 0usize..100usize {
+        q.emit(if i % 2usize == 0 { r } else { Report.empty() });
+        assert(q.count <= CAPACITY);
+    }
+    assert(q.overflows > 0 && q.current == Report.empty());
+    var host = r;
+    while let Some(next) = q.pop() { host = next; }
+    assert(host == Report.empty());
+}
+
+@test
+fn rolling_release_flushes_the_combo_candidate_like_zmk() can(Panic) {
+    // v0.3 position_state_up calls cleanup() before release_combo_key(),
+    // including for the previous letter. E up separates F from J here.
+    var k = Keyboard.new();
+    send(inout k, 3, true, 0);
+    send(inout k, 16, true, 10000);
+    send(inout k, 3, false, 20000);
+    send(inout k, 19, true, 25000);
+    k.advance(100000);
+    assert(k.usb.current.down(9) && k.usb.current.down(13) && !k.usb.current.down(40));
+}
+
+@test
+fn lost_half_releases_usage_before_its_modifier() can(Panic) {
+    var k = Keyboard.new();
+    send(inout k, 24, true, 0);
+    send(inout k, 27, true, 10);
+    assert(k.usb.current.mods == 1 && k.usb.current.down(6));
+    while let Some(_) = k.usb.pop() {}
+    k.disconnect(0);
+    let first = k.usb.pop() ?? panic("missing key up");
+    assert(first.mods == 1 && !first.down(6));
+    assert(k.usb.pop() == Some(Report.empty()) && k.usb.count == 0);
+}

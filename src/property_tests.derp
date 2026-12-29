@@ -1,0 +1,76 @@
+import std.core.property.{Counterexample};
+import std.linux.property.{generated_bytes};
+import scenario.{property, seed_of, replay, recover};
+import simulation.{Simulation};
+import radio_frame.{Packet};
+import hub.{Hub};
+import hid.{Report};
+import air.{Faults};
+import timebase.{NEVER};
+
+@test
+fn faults_release_and_converge() -> Result[(), Counterexample] can(Ffi, Block, Alloc, Panic) {
+    return generated_bytes(128usize, 0usize, 1200usize, 256usize, |raw| property(raw));
+}
+
+@test
+fn byte_stream_is_repeatable() can(Panic) {
+    let raw = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        15u8, 63u8, 0u8, 25u8, 1u8, 7u8, 1u8, 2u8, 90u8, 0u8, 8u8, 208u8, 29u8, 0u8, 70u8];
+    var a = Simulation.new(seed_of(raw[..]));
+    var b = Simulation.new(seed_of(raw[..]));
+    assert(replay(inout a, raw[..]) && replay(inout b, raw[..]));
+    assert(a.air.frames > 0 && a.air.frames == b.air.frames && a.mouse_delivered == b.mouse_delivered);
+    assert(recover(inout a) && recover(inout b));
+    assert(a.host.history == b.host.history && a.clock.events == b.clock.events);
+    assert(a.halves[0].meter == b.halves[0].meter && a.halves[1].meter == b.halves[1].meter);
+}
+
+fn bad_packet(raw: Slice[u8]) -> bool {
+    var hub = Hub.new([13u8; 32], [22u8; 32]);
+    var p = Packet.empty();
+    for i in 0usize..raw.len() { p.bytes[i] = raw[i]; }
+    return hub.receive(p, 0, [1u8; 12]) == None && hub.keys.usb.current == Report.empty()
+        && hub.delay(0) == NEVER && hub.rejected == 1;
+}
+
+@test
+fn unpaired_data_never_types() -> Result[(), Counterexample] can(Ffi, Block, Alloc) {
+    return generated_bytes(4096usize, 0usize, 32usize, 128usize, |raw| bad_packet(raw));
+}
+
+@test
+fn saturated_air_and_hid_queues_recover() can(Panic) {
+    var s = Simulation.new(99);
+    s.set_mouse(true);
+    s.air.faults.latency = 180000;
+    s.after(160000);
+    assert(s.air.occupied == 56 && s.air.overflow > 0);
+    s.set_mouse(false);
+    s.air.faults = Faults { ..default };
+    s.after(300000);
+    s.usb(false);
+    for i in 0usize..48usize {
+        s.key(5, true);
+        s.after(9000);
+        s.key(5, false);
+        s.after(9000);
+    }
+    assert(s.hub.keys.usb.overflows >= 2 && s.hub.keys.usb.count <= 32);
+    assert(recover(inout s));
+}
+
+@test
+fn bounded_energy_under_total_outage() can(Panic) {
+    var s = Simulation.new(99);
+    s.air.faults.blackout = true;
+    s.key(2, true);
+    s.after(8000000);
+    s.key(2, false);
+    s.after(600000);
+    let attempts = s.halves[0].meter.attempts;
+    assert(attempts < 80 && s.halves[0].sleeping());
+    s.after(86400000000);
+    assert(s.halves[0].meter.attempts == attempts && s.clock.now > 86400000000);
+    assert(recover(inout s));
+}

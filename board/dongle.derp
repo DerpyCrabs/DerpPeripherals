@@ -1,0 +1,220 @@
+import paired.{ROLE, ROOT, OTHER, USB_BOOT_KEY};
+import nor.{park};
+import platform.{setup, time, events, RADIO, random_ready, random_peek, random_consume, crystal_start, crystal_ready, bootloader, wait};
+import usb_boot.{challenge, authorized};
+import radio.{Radio, busy, sample_rssi};
+import radio_frame.{Packet, HELLO, CHALLENGE};
+import transmitter.{CHANNELS, CHANNEL_SAMPLE_US};
+import timebase.{Rtc, NEVER, earlier, remaining};
+import hub.{Hub};
+import endpoint.{Endpoint};
+
+static_assert(ROLE == 2);
+@extern("C") fn dp_usb_init();
+@extern("C") fn dp_usb_task(now_ms: u32);
+@extern("C") fn dp_usb_wake_host();
+@extern("C") fn dp_usb_state() -> u32;
+@extern("C") fn dp_usb_send(id: u32, data: *u8, len: u32) -> u32;
+@extern("C") fn dp_usb_diagnostic(data: *u8);
+@extern("C") fn dp_usb_halves(data: *u8);
+@extern("C") fn dp_fault_reason() -> u32;
+@extern("C") fn memcpy(dst: *mut u8, src: *u8, n: usize) -> *mut u8;
+
+const MOUNTED: u32 = 1u32;
+const READY: u32 = 2u32;
+const BOOT: u32 = 4u32;
+const SUSPENDED: u32 = 8u32;
+const RESYNC: u32 = 16u32;
+const PENDING: u32 = 32u32;
+const STOP_RADIO: u32 = 64u32;
+const WAKE_ALLOWED: u32 = 128u32;
+const RESUMED: u32 = 256u32;
+const ENTER_UF2: u32 = 512u32;
+
+// TinyUSB calls these synchronously in dp_usb_task, never in the ISR.
+// The adapter checks both report type and exact length before entry.
+@export("C")
+pub fn dp_boot_challenge(dst: *mut u8) -> u32 can(Mmio, RawPtr, Ffi) {
+    if !random_ready() { return 0; }
+    let nonce = random_peek();
+    random_consume();
+    if nonce == [0u8; 12] { return 0; }
+    let message = challenge(nonce);
+    let _ = memcpy(dst, raw_ptr(message[0]), 32usize);
+    return 1;
+}
+
+@export("C")
+pub fn dp_boot_verify(src: *u8, tag: *u8) -> u32 can(RawPtr, Ffi) {
+    var message = [0u8; 32];
+    var mac = [0u8; 32];
+    let _ = memcpy(raw_mut(inout message[0]), src, 32usize);
+    let _ = memcpy(raw_mut(inout mac[0]), tag, 32usize);
+    return if authorized(USB_BOOT_KEY, message, mac) { 1u32 } else { 0u32 };
+}
+
+fn diagnostic(hub: Hub, radio: Radio, state: u32, ms: u32, reset: u32) can(Ffi, RawPtr) {
+    // Diagnostic feature 3 contains counters only. No matrix, keys or text.
+    var data = [0u8; 36];
+    data[0] = 2;
+    data[1] = CHANNELS[hub.channel];
+    data[2] = state as u8;
+    data[3] = dp_fault_reason() as u8;
+    let counters = [ms, hub.accepted, hub.duplicates, hub.expired, hub.rejected,
+        radio.errors, hub.keys.usb.overflows, reset];
+    for i in 0usize..8usize {
+        for j in 0usize..4usize {
+            data[4usize + i * 4usize + j] = (counters[i] >> (j as u32 * 8u32)) as u8;
+        }
+    }
+    dp_usb_diagnostic(raw_ptr(data[0]));
+    let halves = hub.diagnostics();
+    dp_usb_halves(raw_ptr(halves[0]));
+}
+
+@export("C")
+@max_stack(12288)
+pub fn firmware() can(Mmio, RawPtr, Asm, IrqUnsafe, Ffi) {
+    let reset = setup();
+    park();
+    crystal_start();
+    var rtc = Rtc.new();
+    var hub = Hub.new(ROOT, OTHER);
+    var radio = Radio.init(ROLE);
+    var endpoint = Endpoint.new();
+    var sample_at = 0u32;
+    var stats_at = 0u32;
+    var previous = 0u32;
+    var fraction = 0u32;
+    var ms = 0u32;
+    var sampling = false;
+    var pressed = false;
+    var pending: Option[Packet] = None;
+    var received_at = 0u32;
+    var turnaround = 0u32;
+    dp_usb_init();
+    loop {
+        let flags = events();
+        let now = time(inout rtc);
+        let delta = (now -% previous) + fraction;
+        hub.elapse(delta / 1000u32);
+        ms = ms +% (delta / 1000u32);
+        fraction = delta % 1000u32;
+        previous = now;
+        endpoint.sleep.advance(now);
+        let before = hub.received_masks();
+        if (flags & RADIO != 0 || radio.delay(now) == 0) && radio.completed() {
+            let errors = radio.errors;
+            if let Some(packet) = radio.finished() {
+                let nonce = if packet.kind() == HELLO { random_peek() } else { [0u8; 12] };
+                let rejected = hub.rejected;
+                if let Some(reply) = hub.receive(packet, now, nonce) {
+                    if reply.kind() == CHALLENGE && reply.random() == nonce { random_consume(); }
+                    pending = Some(reply);
+                    received_at = now;
+                    turnaround = hub.turnaround(reply, now);
+                }
+                if hub.rejected == rejected { endpoint.sleep.heard(now); }
+            }
+            if radio.errors != errors { hub.damaged_frame(); }
+            sampling = false;
+        }
+        hub.advance(now);
+        let received = hub.received_masks();
+        if received[0] & ~before[0] != 0 || received[1] & ~before[1] != 0 {
+            pressed = true;
+        }
+        // Only a verified request can reserve this short slot. Service
+        // TinyUSB after starting the reply, so a control transfer cannot
+        // consume the half's listening window. IRQs stay enabled.
+        if let Some(reply) = pending {
+            if crystal_ready() {
+                let at = time(inout rtc);
+                let guard = remaining(at, received_at, turnaround);
+                if guard != 0 {
+                    wait(inout rtc, at, guard);
+                    continue;
+                }
+                radio.send(reply, hub.channel, 1u32 + (reply.peer() as u32), at);
+                hub.reply_sent(reply, at);
+                pending = None;
+            }
+        }
+        dp_usb_task(ms);
+        let state = dp_usb_state();
+        if state & (ENTER_UF2 | MOUNTED | SUSPENDED | STOP_RADIO | BOOT) == (ENTER_UF2 | MOUNTED) {
+            bootloader();
+        }
+        let current = time(inout rtc);
+        let boot = state & BOOT != 0;
+        if state & RESYNC != 0 { endpoint.reconnect(inout hub.keys.usb, boot); }
+        else if state & RESUMED != 0 || endpoint.sleep.active && state & SUSPENDED == 0 {
+            endpoint.resume(inout hub.keys.usb, boot, current);
+        }
+        let suspended = state & SUSPENDED != 0;
+        var retry = state & PENDING != 0;
+        if suspended {
+            let remote = state & WAKE_ALLOWED != 0;
+            if !endpoint.sleep.active { endpoint.suspend(hub.keys.usb, remote, current, pressed); }
+            // An IRQ can report SUSPENDED before the task has delivered
+            // the TinyUSB callback carrying this host's wake permission.
+            if remote { endpoint.sleep.permitted = true; }
+            if endpoint.sleep.request(current, pressed, hub.keys.usb.count != 0) {
+                dp_usb_wake_host();
+                retry = true;
+            }
+        }
+        // A SUSPEND IRQ can arrive between task and state above. Keep the
+        // press through the pending callback, never wake without permission.
+        pressed = pressed && suspended && state & (PENDING | WAKE_ALLOWED) == PENDING;
+        if radio.delay(current) == 0 { radio.stop(current); }
+        if state & STOP_RADIO != 0 {
+            pending = None;
+            if !radio.idle() { radio.stop(current); }
+        } else if !endpoint.sleep.listening(current) {
+            // Complete any reply already in flight. One RSSI observation
+            // per actual listen window, never count a radio-off gap as quiet.
+            if radio.listening() {
+                let strong = sampling && busy();
+                sampling = false;
+                hub.observe_interference(strong);
+                radio.stop(current);
+            }
+        } else if !crystal_ready() { crystal_start(); }
+        else if radio.idle() && pending == None { radio.listen(hub.channel, current, NEVER); }
+
+        // A damaged packet ends RX and cancels its RSSI sample. Window
+        // boundaries and the CRC counter must survive an interrupted RX.
+        if !suspended && remaining(current, sample_at, CHANNEL_SAMPLE_US) == 0 {
+            sample_at = current;
+            let old = hub.channel;
+            let strong = sampling && radio.listening() && busy();
+            sampling = false;
+            hub.observe_interference(strong);
+            if old != hub.channel && radio.listening() { radio.stop(current); }
+        }
+
+        if state & (MOUNTED | READY | SUSPENDED) == (MOUNTED | READY) {
+            if let Some(packet) = endpoint.next(inout hub.keys.usb) {
+                if dp_usb_send(packet.id, raw_ptr(packet.bytes[0]), packet.len) != 0 {
+                    endpoint.accepted(inout hub.keys.usb, packet);
+                } else { retry = true; }
+            }
+        }
+        if state & MOUNTED != 0 && (state & RESYNC != 0 || remaining(current, stats_at, 250000) == 0) {
+            diagnostic(hub, radio, state, ms, reset);
+            stats_at = current;
+        }
+        var delay = earlier(hub.delay(current), radio.delay(current));
+        if !sampling && radio.listening() && endpoint.sleep.listening(current) {
+            let ramp = radio.sample_delay(current);
+            if ramp == 0 { sampling = sample_rssi(); }
+            else { delay = earlier(delay, ramp); }
+        }
+        if pending != None && crystal_ready() { delay = earlier(delay, remaining(current, received_at, turnaround)); }
+        if suspended { delay = earlier(delay, endpoint.sleep.delay(current)); }
+        else { delay = earlier(delay, remaining(current, sample_at, CHANNEL_SAMPLE_US)); }
+        if retry { delay = earlier(delay, 500); }
+        wait(inout rtc, current, delay);
+    }
+}

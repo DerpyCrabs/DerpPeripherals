@@ -1,0 +1,147 @@
+// Linux hidraw. The diagnostics CLI opens read-only. Only the dedicated
+// bootloader command opens a control handle. Neither reads input events.
+
+import std.linux.fs.{File, O_RDONLY, O_RDWR, O_NONBLOCK, O_NOFOLLOW};
+import std.linux.posix.{errno_value, EINTR, EINVAL};
+import report.{DeviceInfo, DiagError, FEATURE_REPORT_LEN, HALVES_FEATURE_REPORT_LEN, MAX_REPORT_DESC_SIZE, REPORT_ID_HALVES, STACK_FEATURE_REPORT_LEN};
+
+@extern("C") fn ioctl(fd: i32, request: usize, arg: *mut u8) -> i32;
+
+const IOC_READ: u32 = 2u32;
+const IOC_RW: u32 = 3u32;
+const HID_IOC_TYPE: u32 = 0x48u32; // 'H'
+
+pub comptime fn linux_ioc(dir: u32, kind: u32, nr: u32, size: u32) -> usize {
+    return (((dir << 30u32) | (size << 16u32) | (kind << 8u32) | nr) as usize);
+}
+
+pub const HIDIOCGRDESCSIZE: usize = comptime linux_ioc(IOC_READ, HID_IOC_TYPE, 0x01u32, 4u32);
+pub const HIDIOCGRDESC: usize = comptime linux_ioc(IOC_READ, HID_IOC_TYPE, 0x02u32, 4100u32);
+pub const HIDIOCGRAWINFO: usize = comptime linux_ioc(IOC_READ, HID_IOC_TYPE, 0x03u32, 8u32);
+pub const HIDIOCSBOOT: usize = comptime linux_ioc(IOC_RW, HID_IOC_TYPE, 0x06u32, 33u32);
+
+pub fn hidiocgrawname(len: usize) -> usize {
+    return (((IOC_READ << 30u32) | ((len as u32) << 16u32) | (HID_IOC_TYPE << 8u32) | 0x04u32) as usize);
+}
+
+pub fn hidiocgfeature(len: usize) -> usize {
+    return (((IOC_RW << 30u32) | ((len as u32) << 16u32) | (HID_IOC_TYPE << 8u32) | 0x07u32) as usize);
+}
+
+@repr(C)
+struct HidrawDevInfo {
+    bustype: u32,
+    vendor: i16,
+    product: i16,
+}
+
+@repr(C)
+struct HidrawReportDescriptor {
+    size: u32,
+    value: [u8; 4096],
+}
+
+fn ioctl_retry(fd: i32, request: usize, arg: *mut u8) -> Result[i32, DiagError] can(Ffi, RawPtr, Block) {
+    loop {
+        let rc = ioctl(fd, request, arg);
+        if rc >= 0i32 {
+            return Ok(rc);
+        }
+        let code = errno_value();
+        if code != EINTR {
+            return Err(DiagError.OsError(code));
+        }
+    }
+}
+
+pub linear struct HidrawDevice {
+    fd: File,
+}
+
+impl HidrawDevice {
+    pub fn open_readonly(path: Slice[u8]) -> Result[HidrawDevice, DiagError] can(Alloc, Ffi, Block) {
+        // File.open adds O_CLOEXEC. No subscriptions to the keyboard input stream.
+        let fd = try File.open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW, 0)
+            else |e| return Err(DiagError.OsError(e));
+        return Ok(HidrawDevice { fd: move fd });
+    }
+
+    pub fn open_control(path: Slice[u8]) -> Result[HidrawDevice, DiagError] can(Alloc, Ffi, Block) {
+        let fd = try File.open(path, O_RDWR | O_NONBLOCK | O_NOFOLLOW, 0)
+            else |e| return Err(DiagError.OsError(e));
+        return Ok(HidrawDevice { fd: move fd });
+    }
+
+    pub fn send_boot_response(inout self, report: [u8; 33]) -> bool can(Ffi, Block) {
+        if report[0] != 5 { return false; }
+        var wire = report;
+        // Never repeat SET_REPORT on EINTR or USB disconnect. The write
+        // may already have succeeded. Confirm via re-enumeration instead.
+        let sent = trust(RawPtr) { ioctl(self.fd.raw_fd(), HIDIOCSBOOT, raw_mut(inout wire[0])) };
+        return sent == 33;
+    }
+
+    pub fn raw_info(inout self) -> Result[DeviceInfo, DiagError] can(Ffi, Block) {
+        var info = HidrawDevInfo { bustype: 0u32, vendor: 0i16, product: 0i16 };
+        let _ = try trust(RawPtr) {
+            ioctl_retry(self.fd.raw_fd(), HIDIOCGRAWINFO, raw_mut(inout info) as *mut u8)
+        };
+        return Ok(DeviceInfo {
+            bustype: info.bustype,
+            vendor: info.vendor as u16,
+            product: info.product as u16,
+        });
+    }
+
+    pub fn raw_name(inout self, dst: MutSlice[u8]) -> Result[usize, DiagError] can(Ffi, Block) {
+        if dst.len() != 256usize {
+            return Err(DiagError.OsError(EINVAL));
+        }
+        let req = hidiocgrawname(dst.len());
+        let rc = try trust(RawPtr) {
+            ioctl_retry(self.fd.raw_fd(), req, raw_mut(inout dst[0usize]))
+        };
+        let n = rc as usize;
+        return Ok(if n > dst.len() { dst.len() } else { n });
+    }
+
+    pub fn report_descriptor(inout self, dst: MutSlice[u8]) -> Result[usize, DiagError] can(Ffi, Block) {
+        var desc_size: u32 = 0u32;
+        let _ = try trust(RawPtr) {
+            ioctl_retry(self.fd.raw_fd(), HIDIOCGRDESCSIZE, raw_mut(inout desc_size) as *mut u8)
+        };
+        let len = desc_size as usize;
+        if len == 0usize || len > MAX_REPORT_DESC_SIZE || len > dst.len() {
+            return Err(DiagError.MissingDiagnosticDescriptor);
+        }
+
+        var desc = HidrawReportDescriptor { size: desc_size, value: [0u8; 4096] };
+        let _ = try trust(RawPtr) {
+            ioctl_retry(self.fd.raw_fd(), HIDIOCGRDESC, raw_mut(inout desc) as *mut u8)
+        };
+        if desc.size != desc_size { return Err(DiagError.MissingDiagnosticDescriptor); }
+        for i in 0usize..len {
+            dst[i] = desc.value[i];
+        }
+        return Ok(len);
+    }
+
+    pub fn get_feature_report(inout self, buf: MutSlice[u8]) -> Result[usize, DiagError] can(Ffi, Block) {
+        let ok_diag = buf.len() == FEATURE_REPORT_LEN || buf.len() == STACK_FEATURE_REPORT_LEN;
+        let ok_boot = buf.len() == 33usize && buf[0usize] == 5u8;
+        let ok_halves = buf.len() == HALVES_FEATURE_REPORT_LEN && buf[0usize] == REPORT_ID_HALVES;
+        if !ok_diag && !ok_boot && !ok_halves {
+            return Err(DiagError.OsError(EINVAL));
+        }
+        let req = hidiocgfeature(buf.len());
+        let rc = try trust(RawPtr) {
+            ioctl_retry(self.fd.raw_fd(), req, raw_mut(inout buf[0usize]))
+        };
+        return Ok(rc as usize);
+    }
+
+    pub fn close(own self) can(Ffi, Block) {
+        let HidrawDevice { fd } = move self;
+        let _ = (move fd).close();
+    }
+}

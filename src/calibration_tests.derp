@@ -1,0 +1,106 @@
+import std.alloc.str.{StrBuf};
+import energy.{Profile};
+import calibration.{parse, ConfigError};
+import recording.{header, inspect};
+
+@test
+fn partial_configuration_preserves_the_rest() can(Alloc, Panic) {
+    let source = "# full SoC levels\nsleep_na = 2_550\nboard_na = 0\nscan_us = 499\n";
+    let p = try parse(source, false) else |e| panic("valid profile rejected");
+    assert(p == Profile { sleep_na: 2550, board_na: 0, scan_us: 499, ..default });
+    assert(parse(source, true) == Err(ConfigError.Incomplete));
+}
+
+@test
+fn bad_toml_and_unmodelled_fields_are_errors() can(Alloc, Panic) {
+    assert(parse("scan_us=1\nscan_us=2", false) == Err(ConfigError.Syntax));
+    assert(parse("bad =", false) == Err(ConfigError.Syntax));
+    assert(parse("# no values", false) == Err(ConfigError.Names));
+    assert(parse("tx_nA=4555", false) == Err(ConfigError.Names));
+    assert(parse("scan_us=35\n[typo]", false) == Err(ConfigError.Names));
+    assert(parse("cpu_na=[15600]", false) == Err(ConfigError.Value));
+    assert(parse("layout_us=1.5", false) == Err(ConfigError.Value));
+    assert(parse("off_na='0'", false) == Err(ConfigError.Value));
+}
+
+@test
+fn time_and_charge_constraints_are_checked() can(Alloc, Panic) {
+    assert(parse("board_na=-1", false) == Err(ConfigError.Value));
+    assert(parse("tx_na=1000000001", false) == Err(ConfigError.Value));
+    assert(parse("derive_us=0", false) == Err(ConfigError.Value));
+    assert(parse("hello_us=20001", false) == Err(ConfigError.Value));
+    assert(parse("scan_us=1000", false) == Err(ConfigError.Scan));
+    assert(parse("sleep_na=30000\ncpu_na=29500", false) == Err(ConfigError.Current));
+    assert(parse("tx_na=5", false) == Err(ConfigError.Current));
+    assert(parse("boost_na=23", false) == Err(ConfigError.Current));
+    assert(parse("peak_na=23", false) == Err(ConfigError.Current));
+    assert(parse("adc_us=0", false) == Err(ConfigError.Value));
+    assert(parse("rx_na=22", false) == Err(ConfigError.Current));
+    assert(parse("rng_na=22", false) == Err(ConfigError.Current));
+    assert(parse("rng_byte_us=0", false) == Err(ConfigError.Value));
+}
+
+@test
+fn recording_keeps_exact_profile_and_payload_length() can(Alloc, Panic) {
+    let p = Profile { board_na: 1000000000, crystal_us: 737, seal_us: 42, layout_us: 123, ..default };
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    let raw = "12345678abc";
+    assert(header(p, raw.len(), false, inout out));
+    let offset = out.len();
+    out.append(raw);
+    let meta = try inspect(out.as_slice()) else |err| panic("unreadable header");
+    assert(meta.profile == p && meta.start == offset && !meta.reserved);
+    for end in 10usize..out.len() {
+        if let Ok(_) = inspect(out.as_slice()[..end]) { panic("truncated trace accepted"); }
+    }
+    out.append("!");
+    if let Ok(_) = inspect(out.as_slice()) { panic("extra byte accepted"); }
+    let old = try inspect(raw) else |err| panic("legacy trace rejected");
+    assert(old.start == 0 && !old.reserved && old.profile == Profile { ..default });
+    out.clear();
+    assert(header(p, raw.len(), true, inout out));
+    out.append(raw);
+    let scheduled = try inspect(out.as_slice()) else |err| panic("reserved recording rejected");
+    assert(scheduled.reserved && scheduled.start == out.len() - raw.len() && scheduled.profile == p);
+}
+
+@test
+fn recordings_before_rng_have_defaults_only_for_new_fields() can(Alloc, Panic) {
+    var old = StrBuf.new();
+    defer (move old).dispose();
+    old.append("DP-TRACE1\n");
+    old.write_byte(8);
+    old.write_byte(0);
+    old.write_byte(0);
+    old.append("sleep_na=3000\noff_na=400\ncpu_na=3200000\ntx_na=4700000\nboost_na=9500000\nrx_na=5050000");
+    old.append("\nboard_na=4321\nscan_extra_na=3333\ncrystal_extra_na=66666\nscan_us=49\ncrystal_us=231");
+    old.append("\nseal_us=147\nverify_us=135\nhello_us=351\nchallenge_us=649\nprepare_us=888\nderive_us=941\nlayout_us=36");
+    old.write_byte(0);
+    let offset = old.len();
+    old.append("12345678");
+    let raw = try old.completed() else |e| panic("alloc");
+    let meta = try inspect(raw) else |err| panic("old recording rejected");
+    assert(meta.start == offset && meta.profile.board_na == 4321 && meta.profile.rng_start_us == 128);
+    if let Ok(_) = inspect("DP-TRACE4\n12345678") { panic("unknown version"); }
+}
+
+@test
+fn reserved_v2_recordings_gain_power_defaults() can(Alloc, Panic) {
+    var old = StrBuf.new();
+    defer (move old).dispose();
+    old.append("DP-TRACE2R\n");
+    old.write_byte(8);
+    old.write_byte(0);
+    old.write_byte(0);
+    old.append("sleep_na=3000\noff_na=400\ncpu_na=3200000\ntx_na=4700000\nboost_na=9500000\nrx_na=5050000");
+    old.append("\nboard_na=4321\nscan_extra_na=3333\ncrystal_extra_na=66666\nscan_us=49\ncrystal_us=231");
+    old.append("\nrng_na=630000\nrng_start_us=129\nrng_byte_us=112\nrng_irq_us=4");
+    old.append("\nseal_us=147\nverify_us=135\nhello_us=351\nchallenge_us=649\nprepare_us=888\nderive_us=941\nlayout_us=36");
+    old.write_byte(0);
+    old.append("12345678");
+    let raw = try old.completed() else |e| panic("alloc");
+    let meta = try inspect(raw) else |err| panic("old reserved recording rejected");
+    assert(meta.reserved && meta.profile.rng_start_us == 129 && meta.profile.peak_na == 14800000);
+    assert(meta.profile.divider_na == 2500 && meta.profile.adc_us == 500);
+}

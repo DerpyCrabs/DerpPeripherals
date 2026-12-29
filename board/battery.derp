@@ -1,0 +1,95 @@
+import std.kernel.arch.{dmb_sy};
+import platform.{read, write, clear};
+import nrf.{P0_PIN_CNF, P0_OUTCLR, POWER_USBREGSTATUS, SAADC_INTENCLR, SAADC_ENABLE,
+    SAADC_CH_PSELP, SAADC_CH_PSELN, SAADC_CH_CONFIG, SAADC_RESOLUTION, SAADC_OVERSAMPLE, SAADC_SAMPLERATE,
+    SAADC_TASKS_START, SAADC_TASKS_SAMPLE, SAADC_TASKS_STOP,
+    SAADC_EVENTS_STARTED, SAADC_EVENTS_END, SAADC_EVENTS_STOPPED,
+    SAADC_RESULT_PTR, SAADC_RESULT_MAXCNT, SAADC_RESULT_AMOUNT};
+import telemetry.{Battery, from_adc};
+import timebase.{NEVER, remaining};
+
+// Seeed XIAO BLE. The divider return is sink-only even on USB.
+// Never drive P0.14 high or touch the P0.13 charge-current selector.
+@align(4)
+@trusted_sync
+struct Sample { data: UnsafeCell[u16] }
+static result: Sample = Sample { data: UnsafeCell::[u16].new(0u16) };
+const IDLE: u8 = 0u8;
+const START: u8 = 1u8;
+const BURST: u8 = 2u8;
+const STOP: u8 = 3u8;
+
+pub struct Adc {
+    stage: u8 = IDLE,
+    at: u32 = 0u32,
+    complete: bool = false,
+}
+
+impl Adc {
+    pub fn init() -> Adc can(Mmio, RawPtr) {
+        write(P0_OUTCLR, 1u32 << 14u32);
+        write(P0_PIN_CNF + 14usize * 4usize, 0x603); // S0D1, digital input disconnected
+        write(P0_PIN_CNF + 31usize * 4usize, 2); // AIN7, no pull
+        write(SAADC_INTENCLR, 0xffffffffu32);
+        write(SAADC_ENABLE, 0);
+        for i in 1usize..8usize { write(SAADC_CH_PSELP + i * 16usize, 0); }
+        write(SAADC_CH_PSELN, 0);
+        write(SAADC_CH_CONFIG, 0x01050000); // burst, 40 us acquisition, internal 0.6 V, gain 1/6
+        write(SAADC_RESOLUTION, 2); // 12 bits
+        write(SAADC_OVERSAMPLE, 2); // average four conversions in hardware
+        write(SAADC_SAMPLERATE, 0);
+        return Adc { ..default };
+    }
+
+    pub fn request(inout self, inout gauge: Battery, now: u32, wrapped: bool) can(Mmio, RawPtr, Asm) {
+        if self.stage != IDLE || !gauge.due(now, wrapped, read(POWER_USBREGSTATUS) & 1u32 != 0) { return; }
+        clear(SAADC_EVENTS_STARTED);
+        clear(SAADC_EVENTS_END);
+        clear(SAADC_EVENTS_STOPPED);
+        write(SAADC_CH_PSELP, 8);
+        write(SAADC_ENABLE, 1);
+        write(SAADC_RESULT_PTR, (result.data.get() as usize) as u32);
+        write(SAADC_RESULT_MAXCNT, 1);
+        dmb_sy();
+        write(SAADC_TASKS_START, 1);
+        self.stage = START;
+        self.at = now;
+        self.complete = false;
+    }
+
+    // Let the foreground service the radio and scan the matrix while
+    // EasyDMA is active. A missing event never stalls input or sleep.
+    pub fn poll(inout self, inout gauge: Battery, now: u32) can(Mmio, RawPtr, Asm) {
+        if self.stage == IDLE { return; }
+        let timeout = remaining(now, self.at, 1200) == 0;
+        if self.stage == STOP {
+            let stopped = read(SAADC_EVENTS_STOPPED) != 0;
+            if !stopped && !timeout { return; }
+            // Consume the completed transfer before disabling the peripheral.
+            // A STOP can raise END even if no sample reached RAM.
+            dmb_sy();
+            let valid = stopped && self.complete && read(SAADC_RESULT_AMOUNT) == 1;
+            gauge.measured(if valid { from_adc(volatile_read(result.data.get() as *u16)) } else { 0u16 });
+            write(SAADC_ENABLE, 0);
+            write(SAADC_CH_PSELP, 0);
+            self.stage = IDLE;
+        } else if self.stage == START && read(SAADC_EVENTS_STARTED) != 0 {
+            write(SAADC_TASKS_SAMPLE, 1);
+            self.stage = BURST;
+            self.at = now;
+        } else {
+            self.complete = self.stage == BURST && read(SAADC_EVENTS_END) != 0;
+            if self.complete || timeout {
+                write(SAADC_TASKS_STOP, 1);
+                self.stage = STOP;
+                self.at = now;
+            }
+        }
+    }
+
+    pub fn delay(self, now: u32) -> u32 {
+        if self.stage == IDLE { return NEVER; }
+        let due = remaining(now, self.at, if self.stage == BURST { 220u32 } else { 100u32 });
+        return if due != 0 { due } else { 150u32 };
+    }
+}

@@ -1,0 +1,68 @@
+import matrix.{ROWS, COLUMNS};
+import nrf.{P0_PIN_CNF, P1_PIN_CNF, P0_OUTSET, P1_OUTSET, P0_OUTCLR, P1_OUTCLR, P1_IN,
+    P1_LATCH, P0_DETECTMODE, P1_DETECTMODE,
+    GPIOTE_EVENTS_PORT, GPIOTE_INTENSET, GPIOTE_INTENCLR};
+import platform.{read, write, clear, disarm_wakeup, settle_us};
+
+const PORT: u32 = 0x80000000u32;
+const ROW_MASK: u32 = 0xf000u32;
+const INPUT_PULLDOWN: u32 = 4u32;
+const SENSE_HIGH: u32 = 0x20000u32;
+const OUTPUT: u32 = 3u32;
+
+fn config(pin: u8, value: u32) can(Mmio, RawPtr) {
+    let base = if pin < 32 { P0_PIN_CNF } else { P1_PIN_CNF };
+    write(base + (pin as usize & 31usize) * 4usize, value);
+}
+
+fn drive(pin: u8, high: bool) can(Mmio, RawPtr) {
+    let set = if pin < 32 { P0_OUTSET } else { P1_OUTSET };
+    let clear_pin = if pin < 32 { P0_OUTCLR } else { P1_OUTCLR };
+    write(if high { set } else { clear_pin }, 1u32 << (pin as u32 & 31u32));
+}
+
+pub fn active() can(Mmio, RawPtr) {
+    write(GPIOTE_INTENCLR, PORT);
+    for i in 0usize..4usize { config(ROWS[i], INPUT_PULLDOWN); }
+    for i in 0usize..6usize { drive(COLUMNS[i], false); }
+    clear(GPIOTE_EVENTS_PORT);
+    write(P1_LATCH, ROW_MASK);
+}
+
+pub fn init() can(Mmio, RawPtr) {
+    disarm_wakeup();
+    // LDETECT also avoids nRF52840 anomaly 277 during a fast contact bounce.
+    write(P0_DETECTMODE, 1);
+    write(P1_DETECTMODE, 1);
+    active();
+    for i in 0usize..6usize { config(COLUMNS[i], OUTPUT); }
+}
+
+// Re-read all row levels *after* enabling SENSE. Any edge during handoff
+// either appears here, stays latched or leaves the IRQ pending for WFI.
+pub fn arm() -> bool can(Mmio, RawPtr, Asm) {
+    write(P1_LATCH, ROW_MASK);
+    clear(GPIOTE_EVENTS_PORT);
+    for i in 0usize..4usize { config(ROWS[i], INPUT_PULLDOWN | SENSE_HIGH); }
+    write(GPIOTE_INTENSET, PORT);
+    for i in 0usize..6usize { drive(COLUMNS[i], true); }
+    settle_us(2);
+    return ((read(P1_IN) | read(P1_LATCH)) & ROW_MASK) == 0;
+}
+
+pub fn sample() -> [u8; 6] can(Mmio, RawPtr, Asm) {
+    var values = [0u8; 6];
+    for i in 0usize..6usize {
+        drive(COLUMNS[i], true);
+        // Give the previous diode-isolated row at least 5 us to fall
+        // through its pull-down before reading the next column.
+        settle_us(5);
+        let port = read(P1_IN);
+        for row in 0usize..4usize {
+            let bit = 1u32 << (ROWS[row] as u32 & 31u32);
+            if port & bit != 0 { values[i] |= 1u8 << (row as u32); }
+        }
+        drive(COLUMNS[i], false);
+    }
+    return values;
+}

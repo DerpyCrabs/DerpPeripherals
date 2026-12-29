@@ -1,0 +1,5 @@
+[package]
+name = "peripherals"
+version = "0.1.0"
+entry = "src/main.derp"
+test = "src/tests.derp"

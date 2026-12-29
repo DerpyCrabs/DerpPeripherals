@@ -1,0 +1,71 @@
+// The bytes consumed by scenario.replay remain independently shrinkable.
+// A saved CLI run also includes a complete profile and an exact payload size.
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_starts_with};
+import calibration.{MAX_PROFILE, parse, describe, ConfigError};
+import energy.{Profile};
+
+const BEFORE_RNG: Slice[u8] = "DP-TRACE1\n";
+const MAGIC: Slice[u8] = "DP-TRACE3\n";
+const RESERVED: Slice[u8] = "DP-TRACE3R\n";
+const MAX_RAW: usize = 8usize + 3usize * 65536usize;
+pub const MAX_RECORD: usize = MAX_PROFILE + MAX_RAW + RESERVED.len() + 4usize;
+
+pub struct Header {
+    pub profile: Profile,
+    pub start: usize,
+    pub reserved: bool,
+}
+
+pub fn header(p: Profile, size: usize, reserved: bool, inout buf: StrBuf) -> bool can(Alloc) {
+    if size > MAX_RAW { return false; }
+    if let Err(_) = buf.push_slice(if reserved { RESERVED } else { MAGIC }) { return false; }
+    for i in 0usize..3usize {
+        if let Err(_) = buf.push_byte((size >> (8u32 * (i as u32))) as u8) { return false; }
+    }
+    let start = buf.len();
+    if !describe(p, inout buf, true) { return false; }
+    if buf.len() - start > MAX_PROFILE { return false; }
+    if let Err(_) = buf.push_byte(0u8) { return false; }
+    return true;
+}
+
+pub fn inspect(data: Slice[u8]) -> Result[Header, ConfigError] can(Alloc) {
+    let legacy = slice_starts_with(data, BEFORE_RNG);
+    let old_slots = slice_starts_with(data, "DP-TRACE2R\n");
+    let v2 = old_slots || slice_starts_with(data, "DP-TRACE2\n");
+    let reserved = old_slots || slice_starts_with(data, RESERVED);
+    if !legacy && !v2 && !reserved && !slice_starts_with(data, MAGIC) {
+        if slice_starts_with(data, "DP-TRACE") { return Err(ConfigError.Incomplete); }
+        if data.len() > MAX_RAW { return Err(ConfigError.Incomplete); }
+        return Ok(Header { profile: Profile { ..default }, start: 0, reserved: false });
+    }
+    let prefix = if reserved { RESERVED.len() } else { MAGIC.len() };
+    let offset = prefix + 3usize;
+    if data.len() < offset { return Err(ConfigError.Incomplete); }
+    var n = 0usize;
+    for i in 0usize..3usize { n |= (data[prefix + i] as usize) << (8u32 * (i as u32)); }
+    if n > MAX_RAW || n + offset >= data.len() { return Err(ConfigError.Incomplete); }
+    let start = data.len() - n;
+    if data[start - 1usize] != 0 { return Err(ConfigError.Incomplete); }
+    let config = data[offset..start - 1usize];
+    if legacy || v2 {
+        // Supply exactly the fields absent from that format.
+        var old = StrBuf.new();
+        defer (move old).dispose();
+        if let Err(_) = old.push_slice(config) { return Err(ConfigError.Incomplete); }
+        let defaults = Profile { ..default };
+        comptime for f in fields_of::[Profile]() {
+            if legacy && slice_starts_with(f.name, "rng_") || slice_starts_with(f.name, "adc_")
+                || slice_starts_with(f.name, "peak_") || slice_starts_with(f.name, "divider_") {
+                if let Err(_) = fmt_into(inout old, "\n{}={}", f.name, field(defaults, f)) {
+                    return Err(ConfigError.Incomplete);
+                }
+            }
+        }
+        let restored = try parse(old.as_slice(), true);
+        return Ok(Header { profile: restored, start: start, reserved: reserved });
+    }
+    let profile = try parse(config, true);
+    return Ok(Header { profile: profile, start: start, reserved: reserved });
+}

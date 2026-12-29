@@ -1,0 +1,100 @@
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{eprintln, remove_file};
+import std.linux.proc.{Command, CommandOutput, getenv_slice};
+import std.linux.test.{Test};
+import testing.{Format, assert_contains};
+
+fn peripherals_bin() -> StrBuf can(Alloc, Ffi, Panic) {
+    var bin = StrBuf.new();
+    errdefer (move bin).dispose();
+    let found = try getenv_slice("DERP_ARTIFACT_PERIPHERALS", inout bin) else |e| panic("getenv DERP_ARTIFACT_PERIPHERALS failed");
+    assert(found && !bin.is_empty());
+    return move bin;
+}
+
+fn run_cli(args: Slice[Slice[u8]], label: Slice[u8], timeout_ms: u64) -> CommandOutput can(Alloc, Ffi, Block, Panic) {
+    let bin = peripherals_bin();
+    defer (move bin).dispose();
+    var cmd = try Command.new(bin.as_slice()) else |e| panic("Command.new failed");
+    defer (move cmd).dispose();
+    try cmd.args(args) else |e| panic("Command.args failed");
+    let out = try Test.run_output(cmd, None, label, timeout_ms) else |e| panic("Test.run_output failed");
+    if out.exit_code != 0i32 {
+        eprintln(out.stderr.as_slice());
+        let _ = (move out).dispose();
+        panic("peripherals command exited with non-zero status");
+    }
+    assert(!out.stdout.is_empty());
+    return move out;
+}
+
+@test
+fn simulator_fuzz_record_matches_replay() can(Alloc, Ffi, Block, Panic) {
+    let dir = try Test.temp_dir() else |e| panic("temp_dir failed");
+    let file = try dir.join("stress.trace") else |e| panic("join stress.trace failed");
+    defer (move file).dispose();
+
+    let sim_args = ["simulator", "--seed", "7654321", "--fuzz", "65536", "--record", file.as_slice()];
+    let first = run_cli(sim_args[..], "simulator-fuzz", 60000u64);
+    defer (move first).dispose();
+    assert(assert_contains(first.stdout.as_slice(), "empty_after_recovery=true") == Ok(()));
+
+    let replay_args = ["replay", file.as_slice()];
+    let replayed = run_cli(replay_args[..], "replay-fuzz", 60000u64);
+    defer (move replayed).dispose();
+
+    assert(Format.Text.expect(replayed.stdout.as_slice(), first.stdout.as_slice()) == Ok(()));
+    assert((move dir).close() == Ok(()));
+}
+
+@test
+fn simulator_profile_calibration_persists_after_removing_config() can(Alloc, Ffi, Block, Panic) {
+    let dir = try Test.temp_dir() else |e| panic("temp_dir failed");
+    let config = try dir.write_file("adjusted.toml", "board_na = 27400\nscan_us = 73\n") else |e| panic("write_file failed");
+    defer (move config).dispose();
+    let adjusted = try dir.join("adjusted.trace") else |e| panic("join adjusted.trace failed");
+    defer (move adjusted).dispose();
+
+    let sim_args = ["simulator", "--profile", config.as_slice(), "--record", adjusted.as_slice()];
+    let calibrated = run_cli(sim_args[..], "simulator-calibrated", 30000u64);
+    defer (move calibrated).dispose();
+
+    assert(remove_file(config.as_slice()) == Ok(()));
+    assert(assert_contains(calibrated.stdout.as_slice(), "board_na=27400") == Ok(()));
+    assert(assert_contains(calibrated.stdout.as_slice(), "scan_us=73") == Ok(()));
+
+    let replay_args = ["replay", adjusted.as_slice()];
+    let replayed = run_cli(replay_args[..], "replay-calibrated", 30000u64);
+    defer (move replayed).dispose();
+
+    assert(Format.Text.expect(replayed.stdout.as_slice(), calibrated.stdout.as_slice()) == Ok(()));
+    assert((move dir).close() == Ok(()));
+}
+
+@test
+fn simulator_default_profile_matches_builtin_defaults() can(Alloc, Ffi, Block, Panic) {
+    let profile_args = ["simulator", "--profile", "profiles/default.toml"];
+    let defaults = run_cli(profile_args[..], "simulator-default-profile", 30000u64);
+    defer (move defaults).dispose();
+
+    let plain_args = ["simulator"];
+    let baseline = run_cli(plain_args[..], "simulator-plain", 30000u64);
+    defer (move baseline).dispose();
+
+    assert(Format.Text.expect(defaults.stdout.as_slice(), baseline.stdout.as_slice()) == Ok(()));
+}
+
+@test
+fn stress_benchmark_and_energy_commands_succeed() can(Alloc, Ffi, Block, Panic) {
+    let stress_args = ["stress"];
+    let stress_out = run_cli(stress_args[..], "stress", 60000u64);
+    defer (move stress_out).dispose();
+
+    let bench_args = ["benchmark", "--seed", "12345"];
+    let bench_out = run_cli(bench_args[..], "benchmark", 60000u64);
+    defer (move bench_out).dispose();
+
+    let energy_args = ["energy", "--seed", "12345"];
+    let energy_out = run_cli(energy_args[..], "energy", 60000u64);
+    defer (move energy_out).dispose();
+}

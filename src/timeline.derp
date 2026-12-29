@@ -1,0 +1,107 @@
+// Hosted input for a human-operated simulation. Times are absolute virtual
+// microseconds. Preserve simultaneous operations in their original order.
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_starts_with, slice_split_once, slice_find, slice_eq, parse_u64};
+import calibration.{describe, parse, MAX_PROFILE};
+import energy.{Profile};
+import simulation.{Simulation};
+import scenario.{bounded};
+import recording.{MAX_RECORD};
+import virtual.{Fault};
+
+const PREFIX: Slice[u8] = "DP-INPUT1 ";
+const MARK: Slice[u8] = "\n---\n";
+const MAX_TIME: u64 = 86400000000u64;
+
+pub fn is_input(data: Slice[u8]) -> bool { return slice_starts_with(data, "DP-INPUT"); }
+
+pub struct Session {
+    pub seed: u64,
+    pub profile: Profile,
+    pub start: usize,
+}
+
+pub fn inspect_input(data: Slice[u8]) -> Option[Session] can(Alloc) {
+    if !slice_starts_with(data, PREFIX) || data.len() > MAX_RECORD { return None; }
+    let split = try slice_find(data, MARK);
+    if split < PREFIX.len() || split > MAX_PROFILE + PREFIX.len() + 20usize { return None; }
+    let head = data[PREFIX.len()..split];
+    var profile = Profile { ..default };
+    var digits = head;
+    if let Some((line, fields)) = slice_split_once(head, 10u8) {
+        digits = line;
+        profile = try parse(fields, true) else |err| return None;
+    }
+    let seed = try parse_u64(digits);
+    return Some(Session { seed: seed, profile: profile, start: split + MARK.len() });
+}
+
+pub fn begin_input(inout log: StrBuf, seed: u64, p: Profile) -> bool can(Alloc) {
+    if let Err(_) = fmt_into(inout log, "{}{}", PREFIX, seed) { return false; }
+    if !describe(p, inout log, true) { return false; }
+    return log.push_slice(MARK) == Ok(());
+}
+
+fn append(inout log: StrBuf, now: u64, op: Slice[u8], arg: u32) -> bool can(Alloc) {
+    if now > MAX_TIME { return false; }
+    if let Err(_) = fmt_into(inout log, "{} {} {}\n", now, op, arg) { return false; }
+    return log.len() <= MAX_RECORD;
+}
+
+pub fn finish_input(inout log: StrBuf, now: u64) -> bool can(Alloc) {
+    return append(inout log, now, "end", 0);
+}
+
+// Both the Rune controls and the text reader go through this dispatch.
+// No raw keyboard events, coordinates, frame rate or host times enter the log.
+fn apply(inout s: Simulation, op: Slice[u8], v: u32) -> bool {
+    if slice_eq(op, "down") && v < 42 { s.key(v as usize, true); }
+    else if slice_eq(op, "up") && v < 42 { s.key(v as usize, false); }
+    else if slice_eq(op, "release") && v == 0 { s.release_all(); }
+    else if slice_eq(op, "loss") && v <= 10000 { s.air.faults.loss = v; }
+    else if slice_eq(op, "ack_loss") && v <= 10000 { s.air.faults.ack_loss = v; }
+    else if slice_eq(op, "corrupt") && v <= 10000 { s.air.faults.corrupt = v; }
+    else if slice_eq(op, "duplicate") && v <= 10000 { s.air.faults.duplicate = v; }
+    else if slice_eq(op, "reorder") && v <= 10000 { s.air.faults.reorder = v; }
+    else if slice_eq(op, "burst") { s.air.faults.burst = v; }
+    else if slice_eq(op, "latency") && v <= 250000 { s.air.faults.latency = v; }
+    else if slice_eq(op, "jitter") && v <= 250000 { s.air.faults.jitter = v; }
+    else if slice_eq(op, "busy") && v <= 7 { s.busy(v as u8); }
+    else if slice_eq(op, "blackout") && v < 2 { s.air.faults.blackout = v == 1; }
+    else if slice_eq(op, "mouse") && v < 2 { s.set_mouse(v == 1); }
+    else if slice_eq(op, "reserve") && v < 2 { s.reserve(v == 1); }
+    else if slice_eq(op, "usb") && v < 2 { s.usb(v == 1); }
+    else if slice_eq(op, "vbus") && v < 4 { s.vbus = v as u8; }
+    else if slice_eq(op, "suspend") && v < 2 { s.suspend(v == 1); }
+    else if slice_eq(op, "resume") && v == 0 { s.resume(); }
+    else if slice_eq(op, "reset") && v < 3 { s.reset(v as usize); }
+    else if slice_eq(op, "power_on") && v < 3 { s.power(v as usize, true); }
+    else if slice_eq(op, "power_off") && v < 3 { s.power(v as usize, false); }
+    else { return false; }
+    return true;
+}
+
+pub fn input(inout s: Simulation, inout log: StrBuf, op: Slice[u8], arg: u32) -> Result[(), Fault] can(Alloc) {
+    if !apply(inout s, op, arg) { return Err(Fault.Range); }
+    if log.len() != 0 && !append(inout log, s.clock.now, op, arg) { return Err(Fault.Range); }
+    return Ok(());
+}
+
+pub fn play_input(inout s: Simulation, actions: Slice[u8]) -> bool {
+    var rest = actions;
+    while rest.len() != 0 {
+        let (line, next) = slice_split_once(rest, 10u8) ?? return false;
+        let (time, body) = slice_split_once(line, 32u8) ?? return false;
+        let (op, argument) = slice_split_once(body, 32u8) ?? return false;
+        let at = parse_u64(time) ?? return false;
+        let v = parse_u64(argument) ?? return false;
+        if at < s.clock.now || at > MAX_TIME || v > u32.MAX as u64 { return false; }
+        if at != s.clock.now {
+            if let Err(_) = s.run_until(at) { return false; }
+        }
+        if slice_eq(op, "end") { return v == 0 && next.len() == 0 && bounded(s); }
+        if !apply(inout s, op, v as u32) || !bounded(s) { return false; }
+        rest = next;
+    }
+    return false;
+}

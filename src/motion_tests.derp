@@ -1,0 +1,254 @@
+import motion.{Position, Tracker, MouseUsb, MAX_SPAN};
+import simulation.{Simulation};
+import air.{Faults};
+import hid.{Report};
+import chord_workload.{play, offset};
+import shortcut_workload.{PREFIXES, prime, shortcut};
+import scenario.{bounded, recover};
+
+fn check_slots(inout s: Simulation) can(Panic) {
+    s.set_mouse(false);
+    s.after(30000);
+    assert(s.mouse_sent > 1 && s.mouse_delivered == s.mouse_sent);
+    assert(s.mouse_usb.reports == s.mouse_sent && s.mouse_usb.max_gap == 1000);
+    assert(s.mouse_usb.position == s.movement && s.mouse_usb.merged == 0 && s.mouse_usb.split == 0);
+    assert(s.air.collisions == 0 && s.host.last == Report.empty() && bounded(s));
+}
+
+@test
+fn reserved_slots_preserve_motion_through_two_cold_joins_and_warm_chords() can(Panic) {
+    for phase in 0usize..100usize {
+        for enter in [false, true] {
+            var s = Simulation.new(12345u64 + phase as u64);
+            s.reserve(true);
+            s.set_mouse(true);
+            s.after(phase as u64 * 20u64);
+            for step in 0usize..4usize {
+                let skew = if step == 0 { 0u64 } else { offset(phase, 12345, step) };
+                let result = play(inout s, enter, step % 2usize == 0, skew) ?? panic("incorrect key sequence");
+                assert(result.full_us < 20000);
+            }
+            check_slots(inout s);
+        }
+    }
+}
+
+@test
+fn a_notice_must_leave_the_next_slot_for_the_debounced_state() can(Panic) {
+    for warm in 0usize..4usize {
+        for phase in [0u64, 12u64, 13u64, 60u64, 300u64, 559u64, 560u64, 999u64, 1012u64, 1013u64, 1060u64, 1560u64, 1999u64] {
+            for prefix in PREFIXES {
+                var s = Simulation.new(461005u64 + phase);
+                prime(inout s, warm);
+                s.reserve(true);
+                s.set_mouse(true);
+                s.after(phase);
+                assert(shortcut(inout s, prefix, 500));
+                check_slots(inout s);
+            }
+        }
+    }
+}
+
+@test
+fn slots_do_not_bypass_the_channel_or_synthesize_missing_usb_samples() can(Panic) {
+    var s = Simulation.new(12345);
+    s.set_mouse(true);
+    s.after(10000);
+    assert(!s.reserved && s.mouse_hz() == Some(1000u64));
+    s.reserve(true);
+    assert(s.mouse_hz() == None);
+    s.key(1, true);
+    s.after(20000);
+    assert(s.host.last.down(20));
+    let before = s.mouse_usb.reports;
+    s.air.faults.blackout = true;
+    s.key(1, false);
+    s.after(200000);
+    assert(s.host.last == Report.empty() && s.mouse_usb.reports == before);
+    assert(s.mouse_hz() == Some(91u64) && s.air.lost != 0 && s.halves[0].meter.retries > 0);
+    s.air.faults = Faults { ack_loss: 2500, ..default };
+    s.after(50000);
+    assert(s.mouse_usb.reports > before && s.mouse_usb.max_gap >= 200000);
+    s.reset(2);
+    let reboot = s.mouse_usb.reports;
+    s.after(10000);
+    assert(s.mouse_usb.reports > reboot);
+    s.reserve(false);
+    s.after(10000);
+    assert(s.mouse_hz() != None && recover(inout s));
+    assert(s.mouse_hz() == None);
+}
+
+@test
+fn rate_counts_eligible_usb_polls_across_start_phases_and_a_live_switch() can(Panic) {
+    for phase in [0u64, 670u64, 671u64, 805u64, 999u64] {
+        var s = Simulation.new(207);
+        s.after(phase);
+        s.reserve(true);
+        s.set_mouse(true);
+        s.after(200);
+        assert(s.mouse_hz() == None);
+        s.after(10000);
+        assert(s.mouse_hz() == Some(1000u64));
+        s.reserve(false);
+        assert(s.mouse_hz() == None);
+        s.after(20000);
+        assert(s.mouse_hz() == Some(1000u64));
+    }
+}
+
+@test
+fn a_slow_authenticator_can_overrun_the_reserved_window() can(Panic) {
+    var s = Simulation.new(7);
+    s.reserve(true);
+    s.profile.layout_us = 180;
+    s.set_mouse(true);
+    s.key(1, true);
+    s.after(30000);
+    assert(s.host.last.down(20));
+    assert(s.mouse_usb.max_gap > 1000 && s.mouse_usb.reports < 30);
+    assert(recover(inout s));
+}
+
+@test
+fn both_motion_counters_wrap_and_recover_exact_displacement() can(Panic) {
+    var p = Position.new();
+    var t = Tracker.new();
+    for i in 1usize..8193usize {
+        let n = i as u32;
+        let packed = p.sample(n);
+        if n % MAX_SPAN == 0 {
+            assert(t.receive(n, packed));
+            assert(t.position == p);
+            assert(!t.receive(n - 1u32, 0) && !t.receive(n, packed));
+        }
+    }
+    assert(t.skipped == 0 && t.recovered == 8064);
+}
+
+@test
+fn ambiguous_gaps_reset_the_baseline_without_a_jump() can(Panic) {
+    var p = Position.new();
+    var t = Tracker.new();
+    for i in 1usize..66usize { let _ = p.sample(i as u32); }
+    let a = p.sample(66);
+    assert(t.receive(66, a));
+    assert(t.position == Position.new() && t.skipped == 66 && t.recovered == 0);
+    assert(t.receive(67, p.sample(67)));
+    assert(t.position.x == 511 && t.position.y == -320);
+    let at = t.position;
+    assert(t.receive(68, 0));
+    assert(t.skipped == 67 && t.position == at);
+    t.reset();
+    assert(t.receive(69, 1));
+    assert(t.skipped == 68 && t.position == at);
+}
+
+@test
+fn active_typing_drops_samples_but_preserves_net_motion() can(Panic) {
+    var s = Simulation.new(1917);
+    s.set_mouse(true);
+    s.air.faults = Faults { loss: 1200, duplicate: 1000, corrupt: 700, reorder: 1000, ..default };
+    for i in 0usize..32usize {
+        let pos = if i % 2usize == 0 { 1usize } else { 8usize };
+        s.key(pos, true);
+        s.after(26000);
+        s.key(pos, false);
+        s.after(32000);
+    }
+    s.air.faults = Faults { ..default };
+    s.after(200700);
+    s.set_mouse(false);
+    s.after(20000);
+    assert(s.tracker.skipped == 0 && s.tracker.position == s.movement);
+    assert(s.mouse_usb.position == s.movement && !s.mouse_usb.pending());
+    assert(s.mouse_usb.reports > 0 && s.mouse_usb.max_gap > 1000);
+    assert(s.mouse_late != 0 && s.air.corrupted > 0 && s.tracker.recovered > 0);
+    assert(s.tracker.recovered + s.mouse_delivered == s.mouse_sent);
+    assert(s.host.last == Report.empty() && s.host.count == 64);
+}
+
+@test
+fn outage_independent_reset_and_disabled_intervals() can(Panic) {
+    var s = Simulation.new(1002);
+    s.set_mouse(true);
+    s.after(10700);
+    let before = s.tracker.position;
+    s.air.faults.blackout = true;
+    s.after(80000);
+    s.air.faults.blackout = false;
+    s.after(1000);
+    assert(s.tracker.skipped == 81 && s.tracker.position == before);
+    s.reset(2);
+    s.after(1000);
+    assert(s.tracker.skipped == 82 && s.tracker.position == before);
+    s.after(50000);
+    assert(s.tracker.position != before && s.mouse_max_gap == 81000);
+    s.set_mouse(false);
+    s.after(8000000000);
+    s.set_mouse(true);
+    s.after(10700);
+    assert(s.mouse_max_gap == 81000 && s.host.last == Report.empty());
+}
+
+@test
+fn one_khz_on_an_empty_channel_and_no_busy_work_after_the_last_poll() can(Panic) {
+    var s = Simulation.new(40);
+    s.set_mouse(true);
+    s.after(999);
+    assert(s.mouse_delivered == 1 && s.mouse_usb.pending() && s.mouse_usb.reports == 0);
+    s.after(999000);
+    s.set_mouse(false);
+    s.after(1);
+    assert(s.mouse_usb.reports == 1000 && s.mouse_usb.position == s.movement);
+    assert(s.mouse_usb.max_age == 1000 && s.mouse_usb.max_gap == 1000);
+    assert(s.mouse_usb.merged == 0 && s.mouse_usb.split == 0 && s.host.count == 0);
+    s.after(42000);
+    let before = s.clock.events;
+    s.after(86400000000);
+    assert(s.clock.events == before);
+}
+
+@test
+fn motion_poll_preserves_in_flight_report_and_merges_the_waiting_slot() can(Panic) {
+    var usb = MouseUsb.new();
+    let a = Position { x: 4i64, y: -7i64 };
+    let b = Position { x: -5i64, y: 1i64 };
+    let c = Position { x: 8i64, y: 6i64 };
+    assert(usb.offer(0, a, 0, 331) == Some(1000u64));
+    assert(usb.offer(1, b, 300, 640) == None);
+    assert(usb.offer(2, c, 600, 1140) == None);
+    assert(usb.poll(1000) == Some(2000u64) && usb.position == a);
+    assert(usb.poll(2000) == None && usb.position == c && usb.merged == 1);
+    assert(usb.max_age == 1400 && usb.reports == 2);
+    let far = Position { x: -64000i64, y: 50000i64 };
+    assert(usb.offer(3, far, 2100, 3000) == Some(4000u64));
+    assert(usb.poll(4000) == Some(5000u64) && usb.position.x == -32759 && usb.position.y == 32773);
+    assert(usb.poll(5000) == None && usb.position == far && usb.split == 1);
+}
+
+@test
+fn motion_from_before_reconnect_or_resume_never_reaches_the_cursor() can(Panic) {
+    for action in 0usize..3usize {
+        var s = Simulation.new(372);
+        s.set_mouse(true);
+        s.after(1800);
+        let before = s.mouse_usb.position;
+        assert(s.mouse_usb.pending() && s.mouse_usb.reports == 1);
+        if action == 0 { s.usb(false); }
+        else if action == 1 { s.suspend(false); }
+        else { s.power(2, false); }
+        s.after(5000);
+        assert(!s.mouse_usb.pending() && s.mouse_usb.reports == 1);
+        if action == 0 { s.usb(true); }
+        else if action == 1 { s.resume(); }
+        else { s.power(2, true); }
+        s.after(4000);
+        assert(s.mouse_usb.reports > 1);
+        let count = (s.mouse_usb.reports - 1u64) as i64;
+        assert(s.mouse_usb.position.x == before.x + 511i64 * count);
+        assert(s.mouse_usb.position.y == before.y - 320i64 * count);
+        assert(s.host.last == Report.empty());
+    }
+}

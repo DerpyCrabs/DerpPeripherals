@@ -1,0 +1,89 @@
+import evdev.{Relay, MODS, KEYS, MEDIA, KEY, SYN};
+import hid.{Report};
+import simulation.{Simulation};
+import layout.{KEY as USAGE, MACRO, WIN_ONCE, binding};
+
+struct Trace {
+    // Positive codes are presses, negative codes are releases and zero is SYN.
+    data: [i32; 32] = [0i32; 32],
+    n: usize = 0usize,
+    stop: usize = 32usize,
+}
+
+impl Trace {
+    pub fn post(inout self, kind: u32, code: u8, down: bool) -> bool {
+        if self.n >= self.stop || (kind == SYN && code != 0) || (kind == KEY && code == 0) { return false; }
+        self.data[self.n] = if down { code as i32 } else { -(code as i32) };
+        self.n += 1usize;
+        return true;
+    }
+}
+
+@test
+fn every_slimboard_usage_has_an_evdev_code() can(Panic) {
+    for layer in 0usize..5usize {
+        for pos in 0usize..42usize {
+            let b = binding(layer, pos);
+            if b.kind == USAGE || b.kind == MACRO || b.kind == WIN_ONCE {
+                if b.code != 0 { assert(b.code < 83 && KEYS[b.code as usize] != 0); }
+            }
+        }
+    }
+    assert(MODS[3] == 125 && KEYS[80] == 105 && MEDIA[3] == 115);
+}
+
+@test
+fn a_mouse_frame_does_not_block_rearming_keyboard_output() can(Panic) {
+    var s = Simulation.new(1);
+    s.set_mouse(true);
+    s.after(1);
+    assert(s.air.occupied != 0 && !s.air.keyboard_pending());
+    s.set_mouse(false);
+    s.air.faults.latency = 10000;
+    s.key(1, true);
+    s.after(4000);
+    assert(s.air.keyboard_pending());
+}
+
+@test
+fn relay_orders_modifiers_and_never_replays_stale_frames() can(Panic) {
+    var s = Simulation.new(1);
+    var t = Trace { ..default };
+    var r = Relay.new();
+    s.key(41, true); s.after(10000);
+    s.key(1, true); s.after(10000);
+    assert(r.update(inout t, s.host, true, false));
+    assert(t.n == 4 && t.data[0] == 125 && t.data[1] == 0 && t.data[2] == 16 && t.data[3] == 0);
+    assert(r.update(inout t, s.host, true, false) && t.n == 4);
+    assert(r.update(inout t, s.host, false, false));
+    assert(t.n == 7 && t.data[4] == -16 && t.data[5] == -125 && t.data[6] == 0);
+    assert(r.update(inout t, s.host, true, false) && t.n == 7);
+    s.release_all(); s.after(100000);
+    assert(r.update(inout t, s.host, true, true) && !r.blocked && t.n == 7);
+    s.key(1, true); s.after(10000);
+    assert(r.update(inout t, s.host, true, false) && t.n == 9);
+    s.usb(false);
+    assert(r.update(inout t, s.host, true, false) && t.n == 11 && t.data[9] == -16);
+    assert(r.last == Report.empty());
+}
+
+@test
+fn relay_flushes_history_on_overflow_and_propagates_writer_failure() can(Panic) {
+    var s = Simulation.new(5);
+    var t = Trace { ..default };
+    var r = Relay.new();
+    s.key(1, true); s.after(20000);
+    assert(r.update(inout t, s.host, true, false));
+    for i in 0usize..65usize {
+        s.key(1, false); s.after(15000);
+        s.key(1, true); s.after(15000);
+    }
+    assert(r.update(inout t, s.host, true, false));
+    assert(t.n == 4 && t.data[2] == -16 && r.blocked);
+    s.release_all(); s.after(20000);
+    assert(r.update(inout t, s.host, true, true));
+    t.stop = 4;
+    s.key(39, true); s.after(20000);
+    s.key(1, true); s.after(20000);
+    assert(!r.update(inout t, s.host, true, false));
+}

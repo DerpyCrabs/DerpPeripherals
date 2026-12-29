@@ -1,0 +1,107 @@
+import simulation.{Simulation};
+import air.{Faults, FIRST_FLIGHT};
+import virtual.{SLOTS};
+import hid.{Report, CAPACITY};
+import transmitter.{DEPTH};
+import matrix.{ALL_KEYS};
+
+// Scenario v1 is a byte string. Eight little-endian seed bytes followed by
+// triples (action, argument, wait). Missing bytes are zero, so byte-level
+// shrinking can drop any chunk without invalidating the rest of the trace.
+fn at(raw: Slice[u8], i: usize) -> u8 {
+    if i < raw.len() { return raw[i]; }
+    return 0;
+}
+
+pub fn seed_of(raw: Slice[u8]) -> u64 {
+    var seed = 0u64;
+    for i in 0usize..8usize { seed |= (at(raw, i) as u64) << (8u32 * (i as u32)); }
+    return seed;
+}
+
+pub fn action(inout s: Simulation, op: u8, arg: u8, wait: u8) can(Panic) {
+    let pos = (arg as usize) % 42usize;
+    let device = (arg as usize) % 3usize;
+    let on = arg & 1u8 != 0;
+    let rate = (arg as u32) * 10000u32 / 255u32;
+    let index = op & 31u8;
+    if index < 12 { s.key(pos, index < 6); }
+    else if index == 12 { s.bounce(pos, true); }
+    else if index == 13 { s.bounce(pos, false); }
+    else if index == 14 { s.release_all(); }
+    else if index == 15 { s.air.faults.loss = rate; }
+    else if index == 16 { s.air.faults.ack_loss = rate; }
+    else if index == 17 { s.air.faults.burst = (arg & 31u8) as u32; }
+    else if index == 18 { s.air.faults.blackout = on; }
+    else if index == 19 { s.air.faults.corrupt = rate; }
+    else if index == 20 { s.air.faults.reorder = rate; }
+    else if index == 21 { s.air.faults.duplicate = rate; }
+    else if index == 22 { s.air.faults.latency = 10u32 * (arg as u32); }
+    else if index == 23 { s.air.faults.jitter = 5u32 * (arg as u32); }
+    else if index == 24 { s.busy(arg); }
+    else if index == 25 { s.set_mouse(on); }
+    else if index == 26 { s.reset(device); }
+    else if index == 27 { s.power(device, arg >= 128); }
+    else if index == 28 { s.usb(on); }
+    else if index == 29 {
+        s.air.faults = Faults { ..default };
+        s.busy(0);
+    } else if index == 30 { s.after((arg as u64) * 1000u64); }
+    else { s.key(36usize + (arg as usize) % 6usize, arg >= 128); }
+    s.after((wait as u64) * 53u64);
+}
+
+pub fn bounded(s: Simulation) -> bool {
+    if s.air.occupied > SLOTS - FIRST_FLIGHT || s.hub.keys.usb.count > CAPACITY || s.hub.channel >= 3 { return false; }
+    let tracked = s.tracker.last as u64;
+    if tracked > s.mouse_sent || s.mouse_delivered + s.tracker.recovered > tracked || s.tracker.skipped > tracked {
+        return false;
+    }
+    if s.tracker.skipped == 0 && (s.mouse_delivered + s.tracker.recovered != tracked
+        || tracked == s.mouse_sent && s.tracker.position != s.movement) { return false; }
+    if s.mouse_usb.reports + s.mouse_usb.merged > s.mouse_delivered + s.mouse_usb.split
+        || s.mouse_usb.pending() && (!s.host.connected || !s.dongle || s.endpoint.sleep.active) { return false; }
+    for i in 0usize..2usize {
+        let half = s.halves[i];
+        if half.tx.count > DEPTH || half.tx.channel >= 3
+            || half.scanner.stable > ALL_KEYS || s.hub.keys.masks[i] > ALL_KEYS { return false; }
+        let m = half.meter;
+        if m.peak != m.tx || m.boost != m.tx || m.scan > m.active || m.active + m.system_off + m.unplugged > m.elapsed
+            || m.tx + m.rx > m.peripheral || m.peripheral > m.elapsed - m.unplugged { return false; }
+    }
+    return true;
+}
+
+pub fn replay(inout s: Simulation, raw: Slice[u8]) -> bool can(Panic) {
+    var i = 8usize;
+    while i < raw.len() {
+        action(inout s, raw[i], at(raw, i + 1usize), at(raw, i + 2usize));
+        if !bounded(s) { return false; }
+        i += 3usize;
+    }
+    return true;
+}
+
+// Remove faults without resetting working controllers or clearing their
+// queues. Reconnect only the devices the scenario actually turned off.
+pub fn recover(inout s: Simulation) -> bool can(Panic) {
+    s.set_mouse(false);
+    s.busy(0);
+    s.air.faults = Faults { ..default };
+    s.release_all();
+    if !s.dongle { s.power(2, true); }
+    if !s.host.connected { s.usb(true); }
+    if s.endpoint.sleep.active { s.resume(); }
+    for i in 0usize..2usize {
+        if !s.halves[i].meter.powered { s.power(i, true); }
+    }
+    s.after(1000000);
+    return bounded(s) && s.air.occupied == 0 && s.host.last == Report.empty()
+        && s.hub.keys.usb.current == Report.empty() && s.hub.keys.usb.count == 0
+        && s.hub.keys.masks == [0u32; 2] && s.halves[0].sleeping() && s.halves[1].sleeping();
+}
+
+pub fn property(raw: Slice[u8]) -> bool can(Panic) {
+    var s = Simulation.new(seed_of(raw));
+    return replay(inout s, raw) && recover(inout s);
+}

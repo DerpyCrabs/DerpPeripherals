@@ -1,0 +1,34 @@
+# Baseline estimate for XIAO nRF52840. Parameters have not yet been bench-measured on Slimboard.
+# Override individual fields in a separate profile file as needed.
+
+# Total SoC currents in nA. The model subtracts the shared sleep_na baseline.
+sleep_na = 3160
+off_na = 400
+cpu_na = 3300000
+tx_na = 4800000
+boost_na = 9600000
+peak_na = 14800000
+rx_na = 5200000
+rng_na = 635000
+
+# Additional board/peripheral currents in nA. board_na applies continuously while powered.
+board_na = 10000
+divider_na = 2500
+adc_extra_na = 1000000
+adc_us = 500
+scan_extra_na = 50000
+crystal_extra_na = 400000
+
+# Integer durations in microseconds. Refine from GPIO and current traces after hardware measurement.
+scan_us = 48
+crystal_us = 350
+rng_start_us = 128
+rng_byte_us = 120
+rng_irq_us = 5
+seal_us = 130
+verify_us = 120
+hello_us = 350
+challenge_us = 640
+prepare_us = 640
+derive_us = 940
+layout_us = 35

@@ -1,0 +1,11 @@
+[package]
+name = "slimboard_simulator"
+version = "0.1.0"
+entry = "main.derp"
+
+[dependencies]
+peripherals = { path = "../src" }
+rune = { path = "../../DerpL/libs/rune" }
+
+[build]
+libs = ["evdev"]

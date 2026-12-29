@@ -1,0 +1,148 @@
+// Simulation-only mouse load. The first 32 payload bits carry two cumulative
+// 16-bit counters. A new packet recovers net displacement, never the missing
+// sample times, button transitions or the path between the two positions.
+const MAX_STEP: i64 = 511i64;
+pub const MAX_SPAN: u32 = 64u32;
+static_assert(MAX_STEP * (MAX_SPAN as i64) < 32768i64);
+
+pub struct Position {
+    pub x: i64 = 0i64,
+    pub y: i64 = 0i64,
+}
+
+impl Position {
+    pub fn new() -> Position { return Position { ..default }; }
+
+    // Synthetic motion reverses each axis independently and regularly
+    // crosses both counter boundaries. This is not a sensor model.
+    pub fn sample(inout self, seq: u32) -> u32 {
+        self.x += if seq & 256u32 == 0 { MAX_STEP } else { -384i64 };
+        self.y += if seq & 128u32 == 0 { -320i64 } else { 279i64 };
+        return self.x as u16 as u32 | ((self.y as u16 as u32) << 16u32);
+    }
+}
+
+pub struct Tracker {
+    pub position: Position,
+    pub last: u32 = 0u32,
+    pub recovered: u64 = 0u64,
+    pub skipped: u64 = 0u64,
+    previous: u32 = 0u32,
+    anchored: bool = true,
+}
+
+impl Tracker {
+    pub fn new() -> Tracker { return Tracker { position: Position.new(), ..default }; }
+
+    pub fn reset(inout self) { self.anchored = false; }
+
+    // Only authenticated samples reach this point. Drop late copies. If the
+    // displacement is ambiguous, re-anchor without jumping the cursor.
+    pub fn receive(inout self, seq: u32, packed: u32) -> bool {
+        if seq <= self.last { return false; }
+        let count = seq - self.last;
+        let dx = ((packed as u16) -% (self.previous as u16)) as i16 as i64;
+        let dy = (((packed >> 16u32) as u16) -% ((self.previous >> 16u32) as u16)) as i16 as i64;
+        let bound = count as i64 * MAX_STEP;
+        if !self.anchored || count > MAX_SPAN || dx < -bound || dx > bound || dy < -bound || dy > bound {
+            self.skipped += count as u64;
+        } else {
+            self.position.x += dx;
+            self.position.y += dy;
+            self.recovered += (count - 1u32) as u64;
+        }
+        self.previous = packed;
+        self.last = seq;
+        self.anchored = true;
+        return true;
+    }
+}
+
+// A separate simulated interrupt IN endpoint. One report is owned by USB.
+// Newer samples accumulate behind it as a single cumulative position.
+const POLL_US: u64 = 1000u64;
+struct Sample { position: Position, captured: u64, ready: u64 }
+
+fn axis(delta: i64) -> i16 {
+    if delta < -32767 { return -32767i16; }
+    if delta > 32767 { return 32767i16; }
+    return delta as i16;
+}
+
+fn next_poll(ready: u64) -> u64 { return ready + POLL_US - ready % POLL_US; }
+
+pub struct MouseUsb {
+    pub position: Position,
+    pub reports: u64 = 0u64,
+    pub merged: u64 = 0u64,
+    pub split: u64 = 0u64,
+    pub max_gap: u64 = 0u64,
+    pub max_age: u64 = 0u64,
+    pub last_at: u64 = 0u64,
+    baseline: Position,
+    cutoff: u32 = 0u32,
+    active: Option[Sample] = None,
+    waiting: Option[Sample] = None,
+}
+
+impl MouseUsb {
+    pub fn new() -> MouseUsb {
+        return MouseUsb { position: Position.new(), baseline: Position.new(), ..default };
+    }
+
+    pub fn pending(self) -> bool { return self.active != None; }
+
+    pub fn cancel(inout self, sent: u32, at: Position) {
+        self.active = None;
+        self.waiting = None;
+        self.last_at = 0;
+        self.cutoff = sent;
+        self.baseline = at;
+    }
+
+    // Only the simulation knows the sensor's capture time and the sequence
+    // at USB disconnect. A real device would renegotiate on reconnection.
+    pub fn offer(inout self, previous: u32, at: Position, captured: u64, ready: u64) -> Option[u64] {
+        if previous < self.cutoff {
+            // Discard any interval straddling a suspend or USB disconnect.
+            self.baseline = at;
+            return None;
+        }
+        let sample = Sample { position: at, captured: captured, ready: ready };
+        if self.active != None {
+            if self.waiting != None { self.merged += 1u64; }
+            self.waiting = Some(sample);
+            return None;
+        }
+        self.active = Some(sample);
+        return Some(next_poll(ready));
+    }
+
+    pub fn poll(inout self, now: u64) -> Option[u64] {
+        let sample = try self.active;
+        let dx = axis(sample.position.x - self.baseline.x);
+        let dy = axis(sample.position.y - self.baseline.y);
+        self.position.x += dx as i64;
+        self.position.y += dy as i64;
+        self.baseline.x += dx as i64;
+        self.baseline.y += dy as i64;
+        self.reports += 1u64;
+        if now - sample.captured > self.max_age { self.max_age = now - sample.captured; }
+        if self.last_at != 0 && now - self.last_at > self.max_gap { self.max_gap = now - self.last_at; }
+        self.last_at = now;
+
+        if let Some(next) = self.waiting {
+            self.waiting = None;
+            self.active = Some(next);
+            return Some(next_poll(if now > next.ready { now } else { next.ready }));
+        }
+        if self.baseline != sample.position {
+            // A combined movement can exceed the signed HID axis range.
+            // Carry the remainder without clipping or wrapping the cursor.
+            self.split += 1u64;
+            return Some(now + POLL_US);
+        }
+        self.active = None;
+        return None;
+    }
+}

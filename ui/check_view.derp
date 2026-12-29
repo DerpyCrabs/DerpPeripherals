@@ -1,0 +1,155 @@
+// Exercise Rune hit testing and rendering without connecting to Wayland or
+// synthesizing any events outside this private surface.
+import std.core.time.{Instant};
+import std.linux.fs.{println, write_bytes};
+import rune.{Surface, UiError};
+import rune.scene.{Size, Point, MouseButton, KeyMod, PlatformEvent};
+import controller.{PAUSE, RELEASE, STEP, STEP_TEN, STEP_LONG, MOUSE, RESERVE, BLACKOUT, USB, BUSY, LEFT, RIGHT, DONGLE, LOSS, ACK, DELAY};
+import session.{Window, display};
+import panel.{Canvas};
+import peripherals.hid.{Report};
+
+fn update(inout s: Surface[Window], inout w: Window, events: Slice[PlatformEvent]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if try s.update(inout w, events, "", Instant.at_ns(0)) { s.presented(); }
+    return Ok(());
+}
+
+fn click(inout s: Surface[Window], inout w: Window, id: usize, button: MouseButton) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let area = s.bounds(w.desk.ids[id].id()) ?? return Err(UiError.Tree);
+    let at = Point { x: area.x + area.width * 0.5f32, y: area.y + area.height * 0.5f32 };
+    let mods = KeyMod { ..default };
+    let events = [PlatformEvent.PointerMove(at), PlatformEvent.PointerButton(at, button, true, mods),
+        PlatformEvent.PointerButton(at, button, false, mods)];
+    return update(inout s, inout w, events[..]);
+}
+
+fn press(inout s: Surface[Window], inout w: Window, id: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    return click(inout s, inout w, id, MouseButton.Left);
+}
+
+fn check_centres(s: Surface[Window], w: Window) -> Result[(), UiError] {
+    let area = Canvas.fit(w.desk);
+    for pos in 0usize..42usize {
+        let r = s.bounds(w.desk.ids[pos].id()) ?? return Err(UiError.Tree);
+        ensure(area.contact(r.x + r.width * 0.5f32, r.y + r.height * 0.5f32) == Some(pos), UiError.Application);
+    }
+    return Ok(());
+}
+
+pub fn exercise(inout w: Window, path: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let size = Size { width: 1200.0f32, height: 836.0f32 };
+    var s = try Surface::[Window].new(size, 1.0f32, display);
+    defer (move s).dispose();
+    let empty: [PlatformEvent; 0] = [];
+    try update(inout s, inout w, empty[..]);
+    try check_centres(s, w);
+    let half = Size { width: 640.0f32, height: 500.0f32 };
+    let resize = [PlatformEvent.Resize(half, 1.0f32)];
+    try update(inout s, inout w, resize[..]);
+    ensure(w.desk.width == 640, UiError.Application);
+    try check_centres(s, w);
+    try click(inout s, inout w, 38, MouseButton.Right);
+    ensure(w.desk.down(38), UiError.Application);
+    try press(inout s, inout w, RELEASE);
+    ensure(!w.desk.down(38), UiError.Application);
+    let restore = [PlatformEvent.Resize(size, 1.0f32)];
+    try update(inout s, inout w, restore[..]);
+    println("PASS 42 hit targets at two sizes, rotated thumb, right click and release");
+    try press(inout s, inout w, PAUSE);
+    ensure(w.desk.paused, UiError.Application);
+    try press(inout s, inout w, STEP);
+    ensure(w.desk.sim.clock.now == 1000, UiError.Application);
+    for pos in [38usize, 12usize, 12usize, 38usize] {
+        try press(inout s, inout w, pos);
+        try press(inout s, inout w, STEP_TEN);
+    }
+    ensure(w.desk.sim.hub.keys.layer() == 4, UiError.Application);
+    println("PASS 1 ms step and numeric-layer tap for the window layer");
+    for pos in [40usize, 14usize] {
+        try press(inout s, inout w, pos);
+        try press(inout s, inout w, STEP_TEN);
+    }
+    // S is also a combo candidate. The single-key action must first wait
+    // for the 50 ms window to close while Shift is already visible.
+    ensure(w.desk.sim.host.last.mods == 2 && !w.desk.sim.host.last.down(80), UiError.Application);
+    for i in 0usize..5usize { try press(inout s, inout w, STEP_TEN); }
+    ensure(w.desk.sim.host.last.down(80) && w.desk.sim.host.last.mods == 10, UiError.Application);
+    try press(inout s, inout w, RELEASE);
+    try press(inout s, inout w, STEP_LONG);
+    ensure(w.desk.sim.host.last == Report.empty(), UiError.Application);
+    println("PASS paused one-shot Shift + Super + Left and clean release");
+    let before = w.desk.sim.host.count;
+    try click(inout s, inout w, USB, MouseButton.Right);
+    ensure(w.desk.sim.endpoint.sleep.active, UiError.Application);
+    for id in [1usize, STEP_TEN, STEP_TEN, 1usize, STEP_TEN, STEP_TEN] {
+        try press(inout s, inout w, id);
+    }
+    ensure(w.desk.sim.host.count == before && w.desk.sim.endpoint.sleep.requested, UiError.Application);
+    try press(inout s, inout w, USB);
+    try press(inout s, inout w, STEP_TEN);
+    let first = w.desk.sim.host.at(before) ?? return Err(UiError.Application);
+    ensure(first.value.down(20) && w.desk.sim.host.count == before + 2u64
+        && w.desk.sim.host.last == Report.empty(), UiError.Application);
+    println("PASS USB suspend, wake request and short Q tap delivered on resume");
+    for id in [LEFT, RIGHT, LEFT, RIGHT] {
+        let previous = w.desk.sim.vbus;
+        try click(inout s, inout w, id, MouseButton.Right);
+        ensure(w.desk.sim.vbus == previous ^ (1u8 << ((id - LEFT) as u32)), UiError.Application);
+    }
+    ensure(w.desk.sim.vbus == 0 && w.desk.sim.host.connected, UiError.Application);
+    for id in [LEFT, RIGHT, DONGLE, USB, USB, BLACKOUT, LOSS + 1usize, ACK + 1usize, DELAY + 1usize] {
+        try press(inout s, inout w, id);
+    }
+    let faults = w.desk.sim.air.faults;
+    ensure(faults.blackout && faults.loss == 500 && faults.ack_loss == 500 && faults.latency == 50, UiError.Application);
+    try press(inout s, inout w, 1);
+    try press(inout s, inout w, STEP_TEN);
+    ensure(w.desk.sim.host.last == Report.empty() && w.desk.sim.air.lost != 0, UiError.Application);
+    for id in [BLACKOUT, LOSS, ACK, DELAY, STEP_LONG] { try press(inout s, inout w, id); }
+    ensure(w.desk.sim.host.last.down(20), UiError.Application);
+    try press(inout s, inout w, DONGLE);
+    ensure(w.desk.sim.host.last == Report.empty(), UiError.Application);
+    try press(inout s, inout w, STEP_LONG);
+    ensure(w.desk.sim.host.last.down(20), UiError.Application);
+    println("PASS link controls and receiver reset during held Q");
+    for id in [RELEASE, STEP_LONG, BUSY, STEP_LONG, BUSY, MOUSE, STEP_LONG] {
+        try press(inout s, inout w, id);
+    }
+    ensure(w.desk.sim.host.last == Report.empty() && w.desk.sim.mouse_sent == 251, UiError.Application);
+    ensure(w.desk.sim.mouse_usb.reports == 250 && w.desk.sim.mouse_usb.max_gap == 1000, UiError.Application);
+    let initial = w.desk.sim.reserved;
+    try press(inout s, inout w, RESERVE);
+    ensure(w.desk.sim.reserved != initial && w.desk.sim.mouse, UiError.Application);
+    try press(inout s, inout w, RESERVE);
+    ensure(w.desk.sim.reserved == initial && w.desk.sim.mouse, UiError.Application);
+    for id in [38usize, STEP_LONG, 8usize, STEP_LONG, LOSS + 1usize, ACK + 1usize] {
+        try press(inout s, inout w, id);
+    }
+    ensure(w.desk.sim.hub.keys.layer() == 1 && w.desk.sim.host.last.down(37), UiError.Application);
+    if initial {
+        ensure(w.desk.sim.mouse_usb.reports == 750 && w.desk.sim.mouse_usb.max_gap == 1000
+            && w.desk.sim.mouse_hz() == Some(1000u64), UiError.Application);
+    }
+    try write_frame(inout s, inout w, path);
+    println("PASS shared-channel typing with a mouse and rendered HID history");
+    return Ok(());
+}
+
+// Match the check-view surface exactly, including its 1x device scale.
+pub fn restored_frame(inout w: Window, path: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var s = try Surface::[Window].new(Size { width: 1200.0f32, height: 836.0f32 }, 1.0f32, display);
+    defer (move s).dispose();
+    return write_frame(inout s, inout w, path);
+}
+
+fn write_frame(inout s: Surface[Window], inout w: Window, path: Slice[u8]) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let redraw = [PlatformEvent.PointerLeave, PlatformEvent.RedrawRequested];
+    ensure(try s.update(inout w, redraw[..], "", Instant.at_ns(0)), UiError.Application);
+    let pixels = try s.pixels();
+    s.presented();
+    defer (move pixels).dispose();
+    let png = try pixels.encode_png() else |e| return Err(UiError.Native);
+    defer (move png).dispose();
+    ensure(write_bytes(path, png.as_slice()) == Ok(()), UiError.Native);
+    return Ok(());
+}

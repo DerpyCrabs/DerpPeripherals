@@ -1,0 +1,115 @@
+// Linux workload shared by the contention regression and latency report.
+// Both times are relative to the first physical make, including debounce.
+import simulation.{Simulation};
+import hid.{Report};
+import layout.{binding, pair, COMBO_CODES, COMBO_US};
+
+pub struct Chord {
+    pub first_us: u64,
+    pub full_us: u64,
+}
+
+pub fn offset(phase: usize, seed: u64, step: usize) -> u64 {
+    return (phase as u64 * 1759u64 + seed % 2501u64 * 3u64 + step as u64 * 385u64) % 2501u64;
+}
+
+fn stroke(inout s: Simulation, a: usize, b: usize, offset_us: u64) can(Panic) {
+    s.key(a, true);
+    if offset_us < 10000 {
+        s.after(offset_us);
+        s.key(b, true);
+        s.after(10000u64 - offset_us);
+        s.key(a, false);
+        s.after(offset_us);
+    } else {
+        s.after(10000);
+        s.key(a, false);
+        s.after(offset_us - 10000u64);
+        s.key(b, true);
+        s.after(10000);
+    }
+    s.key(b, false);
+    s.after(40000u64 - offset_us);
+}
+
+fn single(code: u8) -> Report {
+    var r = Report.empty();
+    r.add(code, 0);
+    return r;
+}
+
+// Distinguish an intentional chord from two adjacent taps. In the separate
+// case all four reports must be present in the correct physical order.
+pub fn roll(inout s: Simulation, a: usize, b: usize, offset_us: u64) -> bool can(Panic) {
+    let index = pair(a);
+    if index >= 4 || pair(b) != index || a == b || offset_us > 40000 { return false; }
+    let n = s.host.count;
+    stroke(inout s, a, b, offset_us);
+    if s.host.last != Report.empty() { return false; }
+    let first = s.host.at(n) ?? return false;
+    if offset_us < 10000 {
+        return s.host.count == n + 2u64 && first.value == single(COMBO_CODES[index]);
+    }
+    let up = s.host.at(n + 1u64) ?? return false;
+    let second = s.host.at(n + 2u64) ?? return false;
+    return s.host.count == n + 4u64 && first.value == single(binding(0, a).code)
+        && up.value == Report.empty() && second.value == single(binding(0, b).code);
+}
+
+// Hold both switches through the deadline. The physical gap between
+// makes, never the gap between arriving radio frames, selects the oracle.
+pub fn boundary(inout s: Simulation, a: usize, b: usize, gap: u64) -> bool can(Panic) {
+    let index = pair(a);
+    if index >= 4 || pair(b) != index || a == b { return false; }
+    let n = s.host.count;
+    s.key(a, true);
+    s.after(gap);
+    s.key(b, true);
+    s.after(32000);
+    s.key(a, false);
+    s.after(31000);
+    s.key(b, false);
+    s.after(123000);
+    if s.host.last != Report.empty() { return false; }
+    let first = s.host.at(n) ?? return false;
+    if gap < COMBO_US as u64 {
+        return s.host.count == n + 2u64 && first.value == single(COMBO_CODES[index]);
+    }
+    let first_code = binding(0, a).code;
+    let second_code = binding(0, b).code;
+    var both = single(first_code);
+    both.add(second_code, 0);
+    let second = s.host.at(n + 1u64) ?? return false;
+    let third = s.host.at(n + 2u64) ?? return false;
+    return s.host.count == n + 4u64 && first.value == single(first_code)
+        && second.value == both && third.value == single(second_code);
+}
+
+pub fn play(inout s: Simulation, enter: bool, reverse: bool, skew: u64) -> Option[Chord] can(Panic) {
+    if skew > 2500 { return None; }
+    let left = if enter { 16usize } else { 1usize };
+    let right = if enter { 19usize } else { 8usize };
+    let a = if reverse { right } else { left };
+    let b = if reverse { left } else { right };
+    let start = s.clock.now;
+    let n = s.host.count;
+    stroke(inout s, a, b, skew);
+    if s.host.last != Report.empty() { return None; }
+    let first = try s.host.at(n);
+    let latency = first.at - start;
+    if enter {
+        if first.value != single(40) || s.host.count != n + 2u64 { return None; }
+        return Some(Chord { first_us: latency, full_us: latency });
+    }
+    if s.host.count != n + 4u64 { return None; }
+    let both = try s.host.at(n + 1u64);
+    let last = try s.host.at(n + 2u64);
+    let q = single(20);
+    let i = single(12);
+    var qi = q;
+    qi.add(12, 0);
+    if first.value != q && first.value != i || last.value != q && last.value != i || both.value != qi {
+        return None;
+    }
+    return Some(Chord { first_us: latency, full_us: both.at - start });
+}

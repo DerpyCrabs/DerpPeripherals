@@ -1,0 +1,154 @@
+// Each frame fits one 32-byte ESB-DPL payload. Octets 0 and 1 select
+// version/type and peer, 2..3 are reserved. Never serialize native structs.
+import std.core.aead.{chacha20_poly1305_seal, chacha20_poly1305_open};
+import std.core.crypto.{ct_eq, hmac_sha256};
+import std.core.digest.{hkdf_sha256_extract, hkdf_sha256_expand};
+
+pub const HELLO: u8 = 0x10u8;
+pub const CHALLENGE: u8 = 0x11u8;
+pub const STATE: u8 = 0x12u8;
+pub const ACK: u8 = 0x13u8;
+pub const MOTION: u8 = 0x14u8;
+// Authenticated, key-independent contact notice. No reply or retry.
+pub const NOTICE: u8 = 0x15u8;
+// Fast ramp plus 337 on-air bits at 2 Mbit/s, rounded up.
+pub const FRAME_US: u64 = 169u64;
+pub const RAMP_US: u64 = 40u64;
+pub const SEND_US: u64 = RAMP_US + FRAME_US;
+pub const BOOT_CMD: u32 = 1u32;
+pub const RESET_CMD: u32 = 2u32;
+
+pub const PACKET_LEN: usize = 32usize;
+pub struct Packet { pub bytes: [u8; 32] = [0u8; 32] }
+
+impl Packet {
+    pub fn empty() -> Packet
+        ensures(result.bytes[0] == 0u8 && result.bytes[1] == 0u8 && result.bytes[2] == 0u8 && result.bytes[3] == 0u8)
+    { return Packet { ..default }; }
+    pub fn kind(self) -> u8 ensures(result == self.bytes[0]) { return self.bytes[0]; }
+    pub fn peer(self) -> u8 ensures(result == self.bytes[1]) { return self.bytes[1]; }
+    pub fn sequence(self) -> u32 {
+        var n = 0u32;
+        for i in 0usize..4usize { n |= (self.bytes[4usize + i] as u32) << (8u32 * (i as u32)); }
+        return n;
+    }
+
+    pub fn random(self) -> [u8; 12] {
+        var result = [0u8; 12];
+        for i in 0usize..12usize { result[i] = self.bytes[4usize + i]; }
+        return result;
+    }
+
+    pub fn valid_header(self, kind: u8, peer: u8) -> bool
+        ensures(result == (self.bytes[0] == kind && self.bytes[1] == peer && self.bytes[2] == 0u8 && self.bytes[3] == 0u8))
+    {
+        return self.kind() == kind && self.peer() == peer && self.bytes[2] == 0 && self.bytes[3] == 0;
+    }
+
+    fn nonce(self) -> [u8; 12] {
+        var nonce = [0u8; 12];
+        for i in 0usize..8usize { nonce[i] = self.bytes[i]; }
+        return nonce;
+    }
+}
+
+// Bind the response to the request. Each endpoint supplies a fresh 96-bit
+// challenge from its own RNG. A replayed HELLO cannot install a session.
+pub fn handshake(root: [u8; 32], kind: u8, peer: u8, random: [u8; 12], client: [u8; 12]) -> Packet
+    ensures(result.bytes[0] == kind && result.bytes[1] == peer && result.bytes[2] == 0u8 && result.bytes[3] == 0u8)
+{
+    var p = Packet.empty();
+    p.bytes[0] = kind;
+    p.bytes[1] = peer;
+    for i in 0usize..12usize
+        invariant(p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8)
+    { p.bytes[4usize + i] = random[i]; }
+    var input = [0u8; 28];
+    for i in 0usize..16usize { input[i] = p.bytes[i]; }
+    for i in 0usize..12usize { input[16usize + i] = client[i]; }
+    let mac = hmac_sha256(root[..], input[..]);
+    for i in 0usize..16usize
+        invariant(p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8)
+    { p.bytes[16usize + i] = mac.bytes[i]; }
+    return p;
+}
+
+pub fn verify_handshake(p: Packet, root: [u8; 32], kind: u8, peer: u8, client: [u8; 12]) -> bool
+    ensures(!result || (p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8))
+{
+    if !p.valid_header(kind, peer) || p.random() == [0u8; 12] { return false; }
+    let expected = handshake(root, kind, peer, p.random(), client);
+    return ct_eq(expected.bytes[..], p.bytes[..]);
+}
+
+pub fn derive_session(root: [u8; 32], client: [u8; 12], server: [u8; 12]) -> Option[[u8; 32]] {
+    if client == [0u8; 12] || server == [0u8; 12] { return None; }
+    var salt = [0u8; 24];
+    for i in 0usize..12usize {
+        salt[i] = client[i];
+        salt[12usize + i] = server[i];
+    }
+    let prk = hkdf_sha256_extract(salt[..], root[..]);
+    var key = [0u8; 32];
+    if !hkdf_sha256_expand(prk.bytes, "DerpPeripherals v1", key.as_mut_slice()) { return None; }
+    return Some(key);
+}
+
+// A request and its response have disjoint nonce domains (different kind).
+// Retries always use the cached frame, including the original command.
+pub fn seal(key: [u8; 32], kind: u8, peer: u8, seq: u32, payload: u32, offset: u32) -> Option[Packet]
+    ensures(match result {
+        Some(p) => seq != 0u32
+            && (kind == STATE || kind == ACK || kind == MOTION || kind == NOTICE)
+            && (kind == STATE || offset == 0u32)
+            && p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8,
+        None => true,
+    })
+{
+    if seq == 0 || (kind != STATE && kind != ACK && kind != MOTION && kind != NOTICE) { return None; }
+    if kind != STATE && offset != 0 { return None; }
+    var p = Packet.empty();
+    p.bytes[0] = kind;
+    p.bytes[1] = peer;
+    var plain = [0u8; 8];
+    for i in 0usize..4usize
+        invariant(p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8)
+    {
+        let shift = 8u32 * (i as u32);
+        p.bytes[4usize + i] = (seq >> shift) as u8;
+        plain[i] = (payload >> shift) as u8;
+        plain[4usize + i] = (offset >> shift) as u8;
+    }
+    var cipher = [0u8; 8];
+    let tag = try chacha20_poly1305_seal(key, p.nonce(), p.bytes[0..8], plain[..], cipher.as_mut_slice()) else |err| return None;
+    for i in 0usize..8usize
+        invariant(p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8)
+    { p.bytes[8usize + i] = cipher[i]; }
+    for i in 0usize..16usize
+        invariant(p.bytes[0] == kind && p.bytes[1] == peer && p.bytes[2] == 0u8 && p.bytes[3] == 0u8)
+    { p.bytes[16usize + i] = tag[i]; }
+    return Some(p);
+}
+
+pub fn open_frame(key: [u8; 32], p: Packet, kind: u8, peer: u8) -> Option[(u32, u32)]
+    ensures(match result {
+        Some((_, offset)) => p.bytes[0] == kind && p.bytes[1] == peer
+            && p.bytes[2] == 0u8 && p.bytes[3] == 0u8
+            && (kind == STATE || offset == 0u32),
+        None => true,
+    })
+{
+    if !p.valid_header(kind, peer) || p.sequence() == 0 { return None; }
+    var tag = [0u8; 16];
+    for i in 0usize..16usize { tag[i] = p.bytes[16usize + i]; }
+    var plain = [0u8; 8];
+    try chacha20_poly1305_open(key, p.nonce(), p.bytes[0..8], p.bytes[8..16], tag, plain.as_mut_slice()) else |err| return None;
+    var payload = 0u32;
+    var offset = 0u32;
+    for i in 0usize..4usize {
+        payload |= (plain[i] as u32) << (8u32 * (i as u32));
+        offset |= (plain[4usize + i] as u32) << (8u32 * (i as u32));
+    }
+    if kind != STATE && offset != 0 { return None; }
+    return Some((payload, offset));
+}

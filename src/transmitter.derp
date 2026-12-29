@@ -1,0 +1,420 @@
+import timebase.{remaining, NEVER};
+import matrix.{ALL_KEYS, PRESS_US};
+import snapshot.{RESYNC_US, BACKLOG_US};
+import telemetry.{Battery};
+import radio_frame.{Packet, HELLO, CHALLENGE, STATE, ACK, NOTICE, BOOT_CMD, RESET_CMD, handshake, verify_handshake, derive_session, seal, open_frame};
+
+// Ordinary taps finish before the first keepalive. Two intervals plus
+// a 35 ms delivery budget fit in the receiver's independent release lease.
+pub const HEARTBEAT_US: u32 = 70000u32;
+pub const STALE_US: u32 = BACKLOG_US;
+const REFRESH_US: u32 = 120000u32;
+pub const LEASE_US: u32 = 175000u32;
+pub const STATE_RX_US: u32 = 1100u32;
+pub const HELLO_RX_US: u32 = 1650u32;
+pub const KEEP_CRYSTAL_US: u32 = 4000u32;
+pub const CHANNEL_SAMPLE_US: u32 = 8000u32;
+// Slimboard's ZMK setting, including discovery, retries and replies.
+pub const TX_DBM: u8 = 8u8;
+const REKEY_AFTER: u8 = 8u8;
+const SEARCH_AFTER: u8 = 10u8;
+const OFFLINE_AFTER: u8 = 16u8;
+// Two complete sweeps tolerate one lost probe or reply on the only
+// channel the receiver is listening to, even after an extended outage.
+const OFFLINE_PROBES: u8 = 6u8;
+const HALF_SLOT_US: u32 = 500u32;
+pub const DEPTH: usize = 16usize;
+pub const CHANNELS: [u8; 3] = [8u8, 42u8, 76u8];
+
+struct Entry { mask: u32, at: u32 }
+pub struct Transmitter {
+    root: [u8; 32],
+    pub peer: u8,
+    session: [u8; 32] = [0u8; 32],
+    client: [u8; 12] = [0u8; 12],
+    pub linked: bool = false,
+    opening: bool = false,
+    repeat_hello: bool = false,
+    notice_due: bool = false,
+    announced: bool = false,
+    contact_at: u32 = 0u32,
+    pub sequence: u32 = 0u32,
+    pub mask: u32 = 0u32,
+    queue: [Entry; 16],
+    head: usize = 0usize,
+    pub count: usize = 0usize,
+    flight: Packet,
+    pub waiting: bool = false,
+    sent_at: u32 = 0u32,
+    backoff: u32 = 0u32,
+    confirmed_at: u32 = 0u32,
+    last_hold: Option[u32] = None,
+    pub failures: u8 = 0u8,
+    pub offline: bool = false,
+    recovering: bool = false,
+    recovery_at: u32 = 0u32,
+    refresh: bool = false,
+    pub channel: usize = 0usize,
+    pub battery: Battery,
+    pub transmissions: u32 = 0u32,
+    pub retries: u32 = 0u32,
+    pub dropped: u32 = 0u32,
+    pub overflows: u32 = 0u32,
+    boot: bool = false,
+}
+
+impl Transmitter {
+    pub fn new(peer: u8, root: [u8; 32]) -> Transmitter {
+        return Transmitter {
+            root: root, peer: peer, queue: [Entry { mask: 0, at: 0 }; 16],
+            flight: Packet.empty(), battery: Battery.absent(), ..default
+        };
+    }
+
+    fn discard(inout self, n: usize) {
+        self.dropped = self.dropped +% (n as u32);
+        self.count -= n;
+        self.head = (self.head + n) % DEPTH;
+        self.waiting = false;
+        self.repeat_hello = false;
+        if self.count == 0 { self.recovering = false; }
+    }
+
+    // A lone release or keepalive needs no extended history. Once a
+    // subsequent press arrives its preceding release matters as well.
+    fn expired(self, now: u32) -> usize {
+        var n = 0usize;
+        while n < self.count {
+            let entry = self.queue[(self.head + n) % DEPTH];
+            let refresh = n + 1usize == self.count && (entry.mask == 0 || self.refresh);
+            // A delayed press can be ACKed after its release has already
+            // waited 120 ms. Give that release its own delivery window.
+            if n == 0 && entry.mask == 0 && now -% self.confirmed_at < REFRESH_US { break; }
+            if now -% entry.at < (if refresh { REFRESH_US } else { STALE_US }) { break; }
+            n += 1usize;
+        }
+        return n;
+    }
+
+    fn push(inout self, value: u32, now: u32) {
+        self.queue[(self.head + self.count) % DEPTH] = Entry { mask: value, at: now };
+        self.count += 1usize;
+    }
+
+    // Do not wake to keep two clocks aligned. On a new contact after a
+    // long idle, refresh the shared reference while debouncing instead.
+    pub fn wake(inout self, now: u32, wrapped: bool) {
+        if self.linked && !self.waiting && self.count == 0 && self.mask == 0
+            && (wrapped || now -% self.confirmed_at >= RESYNC_US) { self.linked = false; }
+    }
+
+    // Overlap HELLO or one encrypted notice with debounce. In a live
+    // session send the same notice for every fresh contact, regardless of
+    // key or layer. Never commit or retransmit a raw sample.
+    pub fn contact(inout self, raw: u32, settled: bool, now: u32) -> bool {
+        if raw == 0 {
+            if settled { self.announced = false; }
+            if self.notice_due { self.notice_due = false; return true; }
+        }
+        if self.opening && raw == 0 && (settled || !self.waiting && !self.linked) {
+            self.opening = false;
+            self.repeat_hello = false;
+            self.linked = false;
+            self.waiting = false;
+            return true;
+        }
+        if raw == 0 || self.opening || self.waiting || self.offline
+            || self.count != 0 || self.mask != 0 { return false; }
+        if self.linked {
+            if self.announced || self.sequence == 0 || self.sequence == u32.MAX { return false; }
+            self.notice_due = true;
+            self.announced = true;
+        } else { self.opening = true; }
+        self.contact_at = now;
+        return true;
+    }
+
+    pub fn update(inout self, value: u32, now: u32) {
+        if value == self.mask || value > ALL_KEYS { return; }
+        self.opening = false;
+        self.notice_due = false;
+        let fresh = self.mask == 0;
+        let added = value & ~self.mask != 0;
+        self.mask = value;
+        if value == 0 { self.last_hold = None; }
+        if self.count == DEPTH {
+            self.overflows = self.overflows +% 1u32;
+            self.discard(1);
+        }
+        // A new press may follow an unacknowledged release. Keep both in
+        // order until the original queue has actually aged out.
+        // A held modifier can outlive the session. A new make during
+        // a slow probe must start its own two sweeps immediately. The
+        // full new mask restores that modifier in the same snapshot.
+        if self.offline && added && !self.recovering
+            && (fresh || self.failures >= OFFLINE_PROBES - 1u8) {
+            if self.refresh { self.discard(1); }
+            self.failures = 0;
+            self.channel = 0;
+        } else if self.recovering && added && self.backoff > KEEP_CRYSTAL_US {
+            // Interrupt only the sleep portion of the probe. Its reply
+            // may still be on the air when the new switch settles.
+            self.backoff = KEEP_CRYSTAL_US;
+            self.failures = 0;
+        }
+        self.refresh = false;
+        self.push(value, now);
+    }
+
+    pub fn delay(self, now: u32) -> u32 {
+        if self.waiting {
+            // The paired cold probe can finish before the sixth read.
+            // Keep its nonce until a real down or a settled cancellation.
+            // An unconfirmed contact alone must never start retries.
+            if self.opening && !self.repeat_hello && remaining(now, self.sent_at, self.backoff) == 0 { return NEVER; }
+            // A release can cancel the long wait for another offline probe,
+            // but must leave time for the last probe's challenge to arrive.
+            if self.offline && !self.recovering && self.mask == 0 && self.backoff > KEEP_CRYSTAL_US {
+                return remaining(now, self.sent_at, KEEP_CRYSTAL_US);
+            }
+            return remaining(now, self.sent_at, self.backoff);
+        }
+        if self.count != 0 { return 0; }
+        // A half-period lead puts the notice and STATE in different
+        // phases of a 1 kHz interferer. Both use the same crystal start.
+        if self.notice_due { return remaining(now, self.contact_at, PRESS_US - HALF_SLOT_US); }
+        // Fit two joins into debounce. Right starts first so a right
+        // thumb modifier is announced before a left-hand letter can
+        // commit. A 2 ms separation leaves room for the first reply.
+        if self.opening && !self.linked {
+            let delay = if self.peer == 0 { 2500u32 } else { HALF_SLOT_US };
+            return remaining(now, self.contact_at, delay);
+        }
+        if self.mask != 0 { return remaining(now, self.confirmed_at, HEARTBEAT_US); }
+        return NEVER;
+    }
+
+    fn rekey_after(self) -> u8 {
+        // A fresh authenticated challenge proves that the receiver was
+        // just on this channel. Give its first STATE four extra attempts
+        // before abandoning the new session during a two-sided cold start.
+        return if self.sequence == 1 { REKEY_AFTER + 4u8 } else { REKEY_AFTER };
+    }
+
+    pub fn needs_random(self, now: u32) -> bool {
+        let expired = self.expired(now);
+        // Expiring an all-up queue sends nothing. In particular the
+        // hardware adapter must not consume a fresh nonce for that path.
+        if expired != 0 && expired == self.count && self.mask == 0 { return false; }
+        return (!self.waiting || expired != 0) && (!self.linked || self.sequence == u32.MAX)
+            || self.waiting && self.linked && self.failures >= self.rekey_after() - 1u8;
+    }
+
+    // Both HALs use the same receive policy. The first copy of a cold
+    // probe finishes before either possible CHALLENGE can start.
+    pub fn response_window(self, kind: u8) -> u32 {
+        if kind == NOTICE || self.repeat_hello { return 0; }
+        return if kind == HELLO { HELLO_RX_US } else { STATE_RX_US };
+    }
+
+    pub fn repeating(self) -> bool { return self.repeat_hello; }
+
+    fn timeout(inout self) {
+        self.retries = self.retries +% 1u32;
+        if self.failures < 63 { self.failures += 1u8; }
+        if self.linked && self.failures >= self.rekey_after() {
+            self.linked = false;
+            self.waiting = false;
+            self.failures = REKEY_AFTER;
+        }
+        // A collision does not imply a bad channel. Give each side several
+        // disjoint retries on the last known channel before searching.
+        if !self.offline && self.failures >= OFFLINE_AFTER {
+            // Exhausting the fast retries does not make the queued tap
+            // obsolete. Its original timestamp bounds this search.
+            self.offline = true;
+            self.recovering = true;
+            self.recovery_at = self.queue[self.head].at;
+            self.failures = 0;
+        }
+        // Cold discovery can collide with an entire join on the other
+        // half. During rekeying the old STATE retries already spent most
+        // of this budget. Cap both paths at OFFLINE_AFTER.
+        let search = if self.sequence == 0 { SEARCH_AFTER + 2u8 } else { SEARCH_AFTER };
+        if self.offline || !self.linked && self.failures >= search && self.failures % 2u8 == 0 {
+            self.channel = (self.channel + 1usize) % 3usize;
+        }
+    }
+
+    // A scheduled transmitter may have no slot before debounce completes.
+    // Leave that slot for STATE. Never suppress the state or consume a nonce.
+    pub fn skip_late_notice(inout self, now: u32, wait: u64, scan_us: u32) -> bool {
+        // The last scan occupies the CPU before sealing STATE. Even a slot
+        // one microsecond earlier can still carry a useful ordering notice.
+        if !self.notice_due || wait < remaining(now, self.contact_at, PRESS_US + scan_us) as u64 { return false; }
+        self.notice_due = false;
+        return true;
+    }
+
+    // A scheduled transmitter already avoids the motion frame. Convert a
+    // paired HELLO into a single probe before opening the response window.
+    pub fn single_probe(inout self, period: u32) {
+        if self.repeat_hello {
+            self.repeat_hello = false;
+            self.backoff = period;
+        }
+    }
+
+    // One outstanding frame. Preserve the fresh suffix on a long outage.
+    pub fn transmit(inout self, now: u32, entropy: [u8; 12]) -> Option[Packet] {
+        if self.delay(now) != 0 { return None; }
+        if let Some(ack) = self.last_hold {
+            // The first evidence of a fade can arrive a heartbeat after
+            // the last ACK. Bound the fast search even across a rekey.
+            if remaining(now, ack, HEARTBEAT_US + LEASE_US) == 0 {
+                self.last_hold = None;
+                if self.offline { self.failures = 0; }
+            }
+        }
+        if self.notice_due {
+            self.notice_due = false;
+            self.sequence += 1u32;
+            self.transmissions = self.transmissions +% 1u32;
+            return seal(self.session, NOTICE, self.peer, self.sequence, 0, 0);
+        }
+        if self.waiting && self.repeat_hello {
+            // Repeat exactly the same bytes in a different phase of the
+            // motion stream. The pair shares one nonce, HMAC and listen
+            // window. Later losses use ordinary backoff.
+            self.repeat_hello = false;
+            self.transmissions = self.transmissions +% 1u32;
+            self.sent_at = now;
+            self.backoff = if self.peer == 0 { 2070u32 } else { 2200u32 };
+            return Some(self.flight);
+        }
+        if self.waiting { self.timeout(); }
+        if self.offline && !self.recovering && !self.linked && self.mask == 0 && self.failures >= OFFLINE_PROBES {
+            self.discard(self.count);
+            return None;
+        }
+        let expired = self.expired(now);
+        if expired != 0 {
+            self.discard(expired);
+            if self.count == 0 && self.mask == 0 {
+                self.linked = false;
+                self.failures = 0;
+                return None;
+            }
+        }
+        if self.count == 0 && !self.opening {
+            let value = self.mask;
+            self.push(value, now);
+            self.refresh = true;
+        }
+        if !self.waiting {
+            if self.sequence == u32.MAX { self.linked = false; }
+            if self.linked {
+                self.sequence += 1u32;
+                let entry = self.queue[self.head];
+                // A lone heartbeat still describes the physical hold.
+                // Timestamp it at reseal after a new challenge. Queued
+                // edges always keep their actual debounced switch times.
+                let sampled = if self.refresh { now } else { entry.at };
+                let offset = sampled -% self.confirmed_at;
+                let word = self.battery.state(entry.mask, TX_DBM, now);
+                self.flight = try seal(self.session, STATE, self.peer, self.sequence, word, offset);
+            } else {
+                if entropy == [0u8; 12] || entropy == self.client { return None; }
+                self.client = entropy;
+                self.flight = handshake(self.root, HELLO, self.peer, entropy, [0u8; 12]);
+            }
+        }
+        self.waiting = true;
+        self.transmissions = self.transmissions +% 1u32;
+        self.sent_at = now;
+        let index = ((self.failures as u32 +% self.sequence) % 12u32) as usize;
+        // Distinct, non-integral periods move the two halves through
+        // different phases of periodic interference even after a collision
+        // on the first frame. Neither side waits before its initial launch.
+        // Leave at least 141 us beyond the nominal TX + RX budget.
+        // A 32.768 kHz RTC needs a three-tick compare lead after DISABLED.
+        // Reverse priority for the handshake to decorrelate the next burst.
+        let jitter = (self.client[index] & 15u8) as u32;
+        // Reserve longer slots for the first two snapshots when the hub
+        // can still be handling the other side's session setup.
+        // Break repeated collisions with the opposite hand and a 1 kHz
+        // stream. Contention during simultaneous session setup needs this
+        // earlier than steady-state typing.
+        let spread = self.sequence == 1 && self.failures >= 2 || self.sequence > 2 && self.failures >= 4;
+        let data = if self.peer == 1 && spread { 2220u32 }
+        else if self.sequence > 2 {
+            if self.peer == 0 { 1490u32 } else { 1660u32 }
+        } else if self.failures == 0 {
+            if self.peer == 0 { 1930u32 } else { 1650u32 }
+        } else if self.peer == 0 { 1830u32 } else { 1610u32 };
+        let hello = if self.peer == 0 { 2090u32 } else { 2370u32 };
+        // A confirmed hold gets paired probes during a short outage.
+        // Do not pay this cost when the receiver was absent from the outset.
+        self.repeat_hello = !self.linked && (self.opening && self.failures == 0 || self.offline && self.last_hold != None);
+        self.backoff = if self.repeat_hello {
+            if self.peer == 0 { 400u32 } else { 480u32 }
+        } else { (if self.linked { data } else { hello }) + jitter };
+        if self.offline && self.last_hold == None {
+            if self.recovering {
+                // A stream of new taps must not renew the entire fast
+                // search budget indefinitely when the dongle is unplugged.
+                let age = now -% self.recovery_at;
+                self.backoff = (if age < REFRESH_US { 8500u32 }
+                    else if age < STALE_US { 18000u32 }
+                    else if self.failures < 3 { hello }
+                    else { 96000u32 }) + jitter;
+            } else if self.failures >= OFFLINE_PROBES - 1u8 {
+                let extra = self.failures - (OFFLINE_PROBES - 1u8);
+                let shift = if extra > 2 { 2u32 } else { extra as u32 };
+                self.backoff = (96000u32 << shift) + jitter;
+            }
+        }
+        return Some(self.flight);
+    }
+
+    // Start the retransmission interval from the physical launch. A newly
+    // sealed frame takes longer to prepare than an exact retry.
+    pub fn launched(inout self, elapsed: u32) {
+        if self.waiting && elapsed < STALE_US { self.backoff += elapsed; }
+    }
+
+    // Sample VBUS once for this authenticated ACK. Connecting a cable
+    // later must never execute a previously ignored DFU request.
+    pub fn take_boot(inout self) -> bool {
+        let requested = self.boot;
+        self.boot = false;
+        return requested;
+    }
+
+    pub fn confirm(inout self, reply: Packet, now: u32) -> bool {
+        if !self.waiting || self.repeat_hello { return false; }
+        if self.flight.kind() == HELLO {
+            if !verify_handshake(reply, self.root, CHALLENGE, self.peer, self.client) { return false; }
+            self.session = derive_session(self.root, self.client, reply.random()) ?? return false;
+            self.linked = true;
+            self.sequence = 0;
+        } else {
+            if reply.sequence() != self.sequence { return false; }
+            let (cmd, _) = open_frame(self.session, reply, ACK, self.peer) ?? return false;
+            if cmd > RESET_CMD { return false; }
+            let held = self.mask & self.queue[self.head].mask;
+            self.last_hold = if held != 0 && cmd == 0 { Some(now) } else { None };
+            self.head = (self.head + 1usize) % DEPTH;
+            self.count -= 1usize;
+            self.refresh = false;
+            self.boot = cmd == BOOT_CMD;
+            if cmd == RESET_CMD { self.linked = false; }
+        }
+        self.confirmed_at = now;
+        self.offline = false;
+        self.recovering = false;
+        self.failures = 0;
+        self.waiting = false;
+        return true;
+    }
+}

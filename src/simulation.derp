@@ -1,0 +1,645 @@
+import std.core.effect.{SeededRng};
+import air.{Air, FIRST_FLIGHT, MOUSE_PERIOD};
+import energy.{Meter, Profile};
+import telemetry.{Battery};
+import virtual.{Clock, Pins, Fault};
+import matrix.{Scanner, side_of, scan};
+import timebase.{NEVER, earlier};
+import transmitter.{Transmitter, KEEP_CRYSTAL_US, CHANNEL_SAMPLE_US, TX_DBM};
+import radio_frame.{Packet, HELLO, CHALLENGE, MOTION, NOTICE, seal, open_frame, SEND_US, FRAME_US, RAMP_US};
+import hub.{Hub};
+import hid.{Report};
+import endpoint.{Endpoint};
+import motion.{Position, Tracker, MouseUsb};
+
+const SCAN: usize = 0usize;
+const RETRY: usize = 2usize;
+const HUB_TIMER: usize = 4usize;
+const USB_TIMER: usize = 5usize;
+const MOUSE_TIMER: usize = 6usize;
+const CHANNEL_TIMER: usize = 7usize;
+const RNG_TIMER: usize = 8usize;
+const MOUSE_USB: usize = RNG_TIMER + 3usize;
+static_assert(MOUSE_USB + 1usize == FIRST_FLIGHT);
+pub const WAKE_US: u64 = 60u64;
+pub const POLL_US: u64 = 1000u64;
+pub const HISTORY: usize = 128usize;
+
+// Experimental synchronized link. All launch offsets include the radio
+// ramp. The halves alternate after the 1 kHz motion frame. With the default
+// profile the ACK ends at 953 us and RX is ready again at 993 us.
+const HALF_SLOT: u64 = 250u64;
+const HALF_PERIOD: u64 = 2u64 * MOUSE_PERIOD;
+const ACK_GUARD: u64 = 285u64;
+const JOIN_SLOT: u64 = 490u64;
+static_assert(SEND_US + RAMP_US <= HALF_SLOT);
+static_assert(HALF_SLOT + SEND_US + ACK_GUARD + SEND_US + RAMP_US <= MOUSE_PERIOD);
+
+// A cold join spans two periods. DMA can take the intervening motion
+// frame while the CPU prepares CHALLENGE. Only one downlink can be pending.
+struct Join {
+    launch: u64 = 0u64,
+    prepared: u64 = 0u64,
+    derived: u64 = 0u64,
+}
+
+impl Join {
+    fn busy(self, end: u64, motion: bool, verify: u64) -> bool {
+        if self.launch == 0 { return false; }
+        if end < self.launch {
+            return !motion || end < self.prepared || end + verify > self.launch;
+        }
+        return end < self.launch + SEND_US + RAMP_US + FRAME_US || end < self.derived;
+    }
+}
+
+// Simulation credentials are deliberately deterministic, isolated from the
+// freestanding graph. Production images get distinct, locally generated keys.
+fn test_key(side: usize) -> [u8; 32] { return [(side + 1usize) as u8; 32]; }
+fn receiver() -> Hub { return Hub.new(test_key(0), test_key(1)); }
+
+pub struct Half {
+    pub pins: Pins,
+    pub scanner: Scanner,
+    pub tx: Transmitter,
+    pub meter: Meter,
+    pub sensing: bool = true,
+    pub bootloader: bool = false,
+    pub battery_mv: u16 = 3800u16,
+    crystal_ready: u64 = 0u64,
+    wake_lap: u64 = 0u64,
+}
+
+impl Half {
+    fn new(index: usize) -> Half {
+        var tx = Transmitter.new(index as u8, test_key(index));
+        tx.battery = Battery.new(0);
+        return Half {
+            pins: Pins.new(), scanner: Scanner.new(),
+            tx: tx, meter: Meter.new(), ..default
+        };
+    }
+
+    pub fn sleeping(self) -> bool { return self.sensing && !self.tx.waiting && self.tx.count == 0; }
+}
+
+pub struct Emission { pub at: u64, pub value: Report }
+pub struct Host {
+    pub connected: bool = true,
+    pub last: Report,
+    pub count: u64 = 0u64,
+    pub history: [Emission; 128],
+    scheduled: bool = false,
+    masks: [u32; 2] = [0u32; 2],
+    pub wake_requests: u64 = 0u64,
+    pub last_wake: u64 = 0u64,
+}
+
+impl Host {
+    pub fn new() -> Host {
+        return Host { last: Report.empty(), history: [Emission { at: 0, value: Report.empty() }; 128], ..default };
+    }
+
+    pub fn at(self, n: u64) -> Option[Emission] {
+        if n >= self.count || self.count - n > HISTORY as u64 { return None; }
+        return Some(self.history[(n % (HISTORY as u64)) as usize]);
+    }
+
+    fn emit(inout self, value: Report, now: u64) {
+        self.last = value;
+        self.history[(self.count % (HISTORY as u64)) as usize] = Emission { at: now, value: value };
+        self.count += 1u64;
+    }
+}
+
+@not_send
+pub struct Simulation {
+    pub clock: Clock,
+    pub halves: [Half; 2],
+    pub hub: Hub,
+    pub host: Host,
+    pub endpoint: Endpoint,
+    pub air: Air,
+    pub profile: Profile,
+    pub dongle: bool = true,
+    // POWER.USBREGSTATUS.VBUSDETECT at the two independent USB-C ports.
+    pub vbus: u8 = 0u8,
+    pub mouse: bool = false,
+    pub reserved: bool = false,
+    mouse_epoch: u64 = 0u64,
+    rate_poll: u64 = 0u64,
+    rate_reports: u64 = 0u64,
+    join: Join,
+    pub mouse_sent: u64 = 0u64,
+    pub mouse_delivered: u64 = 0u64,
+    pub mouse_late: u64 = 0u64,
+    pub receiver_busy: u64 = 0u64,
+    pub past_accepted: u64 = 0u64,
+    pub past_rejected: u64 = 0u64,
+    pub past_duplicates: u64 = 0u64,
+    pub past_expired: u64 = 0u64,
+    pub past_drops: [u64; 2] = [0u64; 2],
+    pub mouse_max_gap: u64 = 0u64,
+    pub movement: Position,
+    pub tracker: Tracker,
+    pub mouse_usb: MouseUsb,
+    received_at: u64 = 0u64,
+    available_at: u64 = 0u64,
+    usb_ready_at: u64 = 0u64,
+    entropy: SeededRng,
+    // At Simulation.new all three nodes have already booted and are idle.
+    // Explicit power-on starts with empty hardware reservoirs instead.
+    filled: [u8; 3] = [24u8; 3],
+}
+
+impl Simulation {
+    pub fn new(seed: u64) -> Simulation can(Panic) {
+        return Simulation {
+            clock: Clock.new(), halves: [Half.new(0), Half.new(1)],
+            hub: receiver(), host: Host.new(), endpoint: Endpoint.new(), air: Air.new(seed), profile: Profile { ..default },
+            movement: Position.new(), tracker: Tracker.new(), mouse_usb: MouseUsb.new(), join: Join { ..default },
+            entropy: SeededRng.new(seed ^ 0x6097cbf3u64), ..default
+        };
+    }
+
+    fn random(inout self) -> [u8; 12] {
+        var bytes = [0u8; 12];
+        for i in 0usize..12usize { bytes[i] = self.entropy.next_u64() as u8; }
+        return bytes;
+    }
+
+    fn refill(inout self, device: usize) {
+        if device < 2 { self.halves[device].meter.rng_start(); }
+        self.clock.arm(RNG_TIMER + device, self.profile.rng_start_us + self.profile.rng_byte_us);
+    }
+
+    fn use_random(inout self, device: usize) {
+        if self.filled[device] == 24 { self.refill(device); }
+        self.filled[device] -= 12u8;
+    }
+
+    fn generated(inout self, device: usize) {
+        self.filled[device] += 1u8;
+        let full = self.filled[device] == 24;
+        if !full { self.clock.arm(RNG_TIMER + device, self.profile.rng_byte_us); }
+        if device < 2 {
+            self.halves[device].meter.rng_byte(self.profile, full);
+            if self.filled[device] == 12 && self.halves[device].tx.delay(self.clock.now as u32) == 0 {
+                self.clock.arm(RETRY + device, 0);
+            }
+        }
+    }
+
+    fn schedule(inout self, slot: usize, delay: u32) {
+        if delay == NEVER { self.clock.cancel(slot); }
+        else { self.clock.arm(slot, delay as u64); }
+    }
+
+    fn refresh_hub(inout self) {
+        let now = self.clock.now as u32;
+        // Skip empty RSSI windows without postponing a pending retune
+        // when another device keeps submitting frames.
+        if self.dongle && self.hub.retune_due() {
+            let window = CHANNEL_SAMPLE_US as u64;
+            self.clock.arm(CHANNEL_TIMER, window - self.clock.now % window);
+        }
+        var delay = self.hub.delay(now);
+        if self.endpoint.sleep.active {
+            self.endpoint.sleep.advance(now);
+            let before = self.host.masks;
+            let masks = self.hub.received_masks();
+            self.host.masks = masks;
+            let pressed = masks[0] & ~before[0] != 0 || masks[1] & ~before[1] != 0;
+            if self.endpoint.sleep.request(now, pressed, self.hub.keys.usb.count != 0) {
+                self.host.wake_requests += 1u64;
+                self.host.last_wake = self.clock.now;
+            }
+            delay = earlier(delay, self.endpoint.sleep.deadline(now));
+        }
+        self.schedule(HUB_TIMER, delay);
+        if !self.endpoint.sleep.active && self.host.connected && self.dongle && !self.host.scheduled && self.hub.keys.usb.count != 0 {
+            self.host.scheduled = true;
+            var ready = if self.usb_ready_at > self.clock.now { self.usb_ready_at } else { self.clock.now };
+            if ready >= self.join.launch && ready < self.join.derived { ready = self.join.derived; }
+            let wait = ready - self.clock.now + POLL_US - ready % POLL_US;
+            self.clock.arm(USB_TIMER, wait);
+        }
+    }
+
+    fn wake(inout self, side: usize) {
+        if !self.halves[side].meter.powered || self.halves[side].bootloader || !self.halves[side].sensing { return; }
+        let lap = self.clock.now / 512000000u64;
+        let wrapped = self.halves[side].wake_lap != lap;
+        self.halves[side].wake_lap = lap;
+        self.halves[side].tx.wake(self.clock.now as u32, wrapped);
+        self.sense_battery(side, wrapped);
+        self.halves[side].sensing = false;
+        self.halves[side].meter.off = false;
+        self.halves[side].meter.wakeups += 1u64;
+        self.halves[side].meter.cpu(WAKE_US);
+        // Start the high frequency crystal in parallel with debounce.
+        if !self.halves[side].meter.warm() {
+            self.halves[side].crystal_ready = self.clock.now + self.profile.crystal_us;
+            self.halves[side].meter.start_clock();
+        }
+        self.clock.arm(SCAN + side, WAKE_US);
+    }
+
+    pub fn key(inout self, pos: usize, down: bool) {
+        if pos >= 42 { return; }
+        let side = side_of(pos);
+        if self.halves[side].pins.set(pos, down) && down { self.wake(side); }
+    }
+
+    fn stop_motion_usb(inout self) {
+        self.clock.cancel(MOUSE_USB);
+        self.mouse_usb.cancel(self.mouse_sent as u32, self.tracker.position);
+    }
+
+    pub fn usb(inout self, connected: bool) {
+        self.stop_motion_usb();
+        self.clock.cancel(USB_TIMER);
+        self.host.scheduled = false;
+        self.endpoint = Endpoint.new();
+        self.host.connected = connected;
+        self.host.last = Report.empty();
+        if connected && self.dongle {
+            self.endpoint.reconnect(inout self.hub.keys.usb, false);
+            self.refresh_hub();
+        }
+    }
+
+    pub fn suspend(inout self, permit: bool) {
+        if !self.host.connected || !self.dongle || self.endpoint.sleep.active { return; }
+        self.stop_motion_usb();
+        self.clock.cancel(USB_TIMER);
+        self.host.scheduled = false;
+        self.host.masks = self.hub.received_masks();
+        self.endpoint.suspend(self.hub.keys.usb, permit, self.clock.now as u32, false);
+        self.refresh_hub();
+    }
+
+    pub fn resume(inout self) {
+        if !self.endpoint.sleep.active { return; }
+        self.stop_motion_usb();
+        let boot = self.endpoint.boot;
+        self.endpoint.resume(inout self.hub.keys.usb, boot, self.clock.now as u32);
+        self.refresh_hub();
+    }
+
+    pub fn power(inout self, device: usize, on: bool) {
+        if device > 2 { return; }
+        self.clock.cancel(RNG_TIMER + device);
+        self.filled[device] = 0;
+        if device == 2 {
+            self.stop_motion_usb();
+            self.past_accepted += self.hub.accepted as u64;
+            self.past_rejected += self.hub.rejected as u64;
+            self.past_duplicates += self.hub.duplicates as u64;
+            self.past_expired += self.hub.expired as u64;
+            self.dongle = on;
+            self.endpoint = Endpoint.new();
+            if self.mouse_sent != 0 { self.tracker.reset(); }
+            self.available_at = 0;
+            self.join = Join { ..default };
+            self.usb_ready_at = 0;
+            self.hub = receiver();
+            if on { self.refill(2); }
+            self.clock.cancel(HUB_TIMER);
+            self.clock.cancel(USB_TIMER);
+            self.clock.cancel(CHANNEL_TIMER);
+            if on && self.air.blocked(self.hub.channel) {
+                self.clock.arm(CHANNEL_TIMER, CHANNEL_SAMPLE_US as u64);
+            }
+            self.host.last = Report.empty();
+            self.host.scheduled = false;
+            if on && self.host.connected { self.usb(true); }
+            return;
+        }
+        self.clock.cancel(SCAN + device);
+        self.clock.cancel(RETRY + device);
+        self.past_drops[device] += self.halves[device].tx.dropped as u64;
+        self.halves[device].tx = Transmitter.new(device as u8, test_key(device));
+        self.halves[device].tx.battery = Battery.new(0);
+        self.halves[device].scanner = Scanner.new();
+        self.halves[device].meter.power(on);
+        if on { self.refill(device); }
+        self.halves[device].sensing = true;
+        self.halves[device].bootloader = false;
+        if on && scan(device, self.halves[device].pins.columns) != 0 { self.wake(device); }
+    }
+
+    pub fn reset(inout self, device: usize) {
+        self.power(device, false);
+        self.power(device, true);
+    }
+
+    pub fn reserve(inout self, enabled: bool) {
+        if self.reserved == enabled { return; }
+        self.reserved = enabled;
+        // Keep the phase and all in-flight packets when switching live.
+        let current = self.clock.now / POLL_US;
+        if current > self.rate_poll { self.rate_poll = current; }
+        self.rate_reports = self.mouse_usb.reports;
+    }
+
+    pub fn mouse_hz(self) -> Option[u64] {
+        let current = self.clock.now / POLL_US;
+        if !self.mouse || current <= self.rate_poll { return None; }
+        let polls = current - self.rate_poll;
+        let reports = self.mouse_usb.reports - self.rate_reports;
+        return Some((reports * 1000u64 + polls / 2u64) / polls);
+    }
+
+    pub fn set_mouse(inout self, enabled: bool) {
+        if self.mouse == enabled { return; }
+        self.mouse = enabled;
+        if enabled {
+            self.mouse_epoch = self.clock.now;
+            // Count from the first poll that could carry a fresh report.
+            // A lost first packet still costs a poll, as do all later losses.
+            self.rate_poll = (self.mouse_epoch + SEND_US + self.profile.verify_us) / POLL_US;
+            self.rate_reports = self.mouse_usb.reports;
+            self.received_at = 0;
+            self.mouse_usb.last_at = 0;
+            self.clock.arm(MOUSE_TIMER, 0);
+        }
+        else { self.clock.cancel(MOUSE_TIMER); }
+    }
+
+    pub fn busy(inout self, mask: u8) {
+        self.air.faults.busy_channels = mask & 7u8;
+        if mask == 0 || !self.dongle {
+            self.clock.cancel(CHANNEL_TIMER);
+            self.hub.observe_interference(false);
+        } else { self.clock.arm(CHANNEL_TIMER, CHANNEL_SAMPLE_US as u64); }
+    }
+
+    fn sense_battery(inout self, side: usize, wrapped: bool) {
+        let usb = self.vbus & (1u8 << (side as u32)) != 0;
+        let mv = self.halves[side].battery_mv;
+        if self.halves[side].tx.battery.due(self.clock.now as u32, wrapped, usb) {
+            self.halves[side].meter.samples += 1u64;
+            self.halves[side].tx.battery.measured(mv);
+        }
+    }
+
+    fn sample(inout self, side: usize) {
+        let busy = self.halves[side].meter.free_in();
+        if busy != 0 { self.clock.arm(SCAN + side, busy); return; }
+        let now = self.clock.now as u32;
+        self.sense_battery(side, false);
+        self.halves[side].meter.sample(self.profile);
+        let columns = self.halves[side].pins.columns;
+        let changed = self.halves[side].scanner.sample(side, columns, now);
+        if changed {
+            let stable = self.halves[side].scanner.stable;
+            let settled = self.halves[side].scanner.settled_at;
+            self.halves[side].tx.update(stable, settled);
+        }
+        let next = self.halves[side].scanner.delay();
+        let raw = self.halves[side].scanner.raw;
+        if self.halves[side].tx.contact(raw, next == NEVER, now) || changed {
+            let delay = self.halves[side].tx.delay(now);
+            self.schedule(RETRY + side, delay);
+        }
+        self.halves[side].sensing = next == NEVER;
+        if next == NEVER && self.halves[side].tx.delay(now) == NEVER {
+            self.halves[side].meter.stop_after_rx();
+        }
+        self.schedule(SCAN + side, next);
+    }
+
+    fn slot_wait(self, side: usize, setup: u64) -> u64 {
+        let phase = (self.clock.now - self.mouse_epoch + setup) % HALF_PERIOD;
+        return (HALF_PERIOD + (side as u64) * MOUSE_PERIOD + HALF_SLOT - phase) % HALF_PERIOD;
+    }
+
+    fn transmit(inout self, side: usize) {
+        let now = self.clock.now as u32;
+        let busy = self.halves[side].meter.radio_free_in();
+        if busy != 0 { self.clock.arm(RETRY + side, busy); return; }
+        if !self.halves[side].meter.warm() {
+            self.halves[side].meter.start_clock();
+            self.halves[side].crystal_ready = self.clock.now + self.profile.crystal_us;
+        }
+        let ready = self.halves[side].crystal_ready;
+        if ready > self.clock.now { self.clock.arm(RETRY + side, ready - self.clock.now); return; }
+        let slotted = self.mouse && self.reserved;
+        if slotted {
+            let wait = self.slot_wait(side, self.profile.seal_us);
+            if self.halves[side].tx.skip_late_notice(now, wait, self.profile.scan_us as u32) { return; }
+        }
+        let need = self.halves[side].tx.needs_random(now);
+        if need && self.filled[side] < 12 { return; }
+        let random = self.random();
+        let retry = self.halves[side].tx.waiting;
+        let planned = self.halves[side].tx.repeating();
+        let linked = self.halves[side].tx.linked;
+        if let Some(packet) = self.halves[side].tx.transmit(now, random) {
+            let channel = self.halves[side].tx.channel;
+            let hello = packet.kind() == HELLO;
+            if slotted && hello { self.halves[side].tx.single_probe(HALF_PERIOD as u32); }
+            let budget = self.halves[side].tx.response_window(packet.kind()) as u64;
+            let fresh = hello && need && packet.random() == random;
+            let cached = retry && !fresh && linked == self.halves[side].tx.linked;
+            if fresh { self.use_random(side); }
+            let cpu = if cached { 20u64 } else if hello { self.profile.hello_us } else { self.profile.seal_us };
+            // Waiting keeps the crystal running, but costs no CPU time.
+            let setup = if slotted { cpu + self.slot_wait(side, cpu) } else { cpu };
+            self.halves[side].tx.launched(setup as u32);
+            self.halves[side].meter.cpu(cpu);
+            self.halves[side].meter.send(setup, SEND_US, budget, TX_DBM, retry && !planned);
+            self.air.launch(inout self.clock, packet, channel, setup, TX_DBM);
+            let due = self.halves[side].tx.delay(now);
+            if packet.kind() != NOTICE && due as u64 > setup + SEND_US + budget + (KEEP_CRYSTAL_US as u64) {
+                self.halves[side].meter.stop_after_rx();
+            }
+        } else if self.halves[side].tx.delay(now) == NEVER {
+            self.halves[side].meter.stop_clock();
+        }
+        let delay = self.halves[side].tx.delay(now);
+        self.schedule(RETRY + side, delay);
+    }
+
+    fn motion(inout self) {
+        // Sustained, authenticated 1 kHz traffic on a third address. Motion
+        // does not join the keyboard ACK queue or the keyboard HID endpoint.
+        if self.mouse_sent == u32.MAX as u64 { self.clock.fail(Fault.Motion); return; }
+        self.mouse_sent += 1u64;
+        let seq = self.mouse_sent as u32;
+        let payload = self.movement.sample(seq);
+        if let Some(packet) = seal(test_key(2), MOTION, 2, seq, payload, 0) {
+            self.air.launch(inout self.clock, packet, self.hub.channel, 0, 0);
+        } else { self.clock.fail(Fault.Motion); return; }
+        self.clock.arm(MOUSE_TIMER, MOUSE_PERIOD);
+    }
+
+    fn arrive(inout self, slot: usize) {
+        let f = self.air.arrive(inout self.clock, slot) ?? return;
+        let p = f.packet;
+        let side = p.peer() as usize;
+        let now = self.clock.now as u32;
+        if !self.dongle { return; }
+        if f.downlink {
+            if side > 1 || !self.halves[side].meter.powered || f.channel != self.halves[side].tx.channel { return; }
+            if !self.halves[side].tx.waiting || !self.halves[side].meter.listening(SEND_US) { return; }
+            let cost = if p.kind() == CHALLENGE { self.profile.derive_us } else { self.profile.verify_us };
+            self.halves[side].meter.cpu(cost);
+            if self.halves[side].tx.confirm(p, now) {
+                self.halves[side].meter.stop_radio();
+                if self.halves[side].tx.take_boot() && self.vbus & (1u8 << (side as u32)) != 0 {
+                    self.power(side, false);
+                    self.halves[side].bootloader = true;
+                } else {
+                    let delay = self.halves[side].tx.delay(now);
+                    let scanning = !self.halves[side].sensing && self.halves[side].scanner.stable == 0;
+                    if delay > KEEP_CRYSTAL_US && !scanning { self.halves[side].meter.stop_clock(); }
+                    else { self.halves[side].meter.start_clock(); }
+                    // The client must authenticate the ACK and derive its
+                    // session before dispatching any immediately queued data.
+                    self.schedule(RETRY + side, if delay == 0 { cost as u32 } else { delay });
+                }
+            }
+        } else if f.channel == self.hub.channel {
+            // The receiver must be ready for the preamble, not just for END.
+            let motion = side == 2 && p.kind() == MOTION;
+            if self.clock.now < self.available_at + FRAME_US || !self.endpoint.sleep.covers(now, SEND_US as u32)
+                || self.join.busy(self.clock.now, motion, self.profile.verify_us) {
+                self.receiver_busy += 1u64;
+                return;
+            }
+            if motion {
+                // Rearm EasyDMA before verifying the saved payload. CPU
+                // work counts even for an invalid or duplicate packet.
+                let verify = self.profile.verify_us;
+                let spill = if verify > FRAME_US { verify - FRAME_US } else { 0u64 };
+                self.usb_ready_at = self.clock.now + verify;
+                self.available_at = self.clock.now + RAMP_US + spill;
+                if let Some(payload) = open_frame(test_key(2), p, MOTION, 2) {
+                    let previous = self.tracker.last;
+                    let skipped = self.tracker.skipped;
+                    if self.tracker.receive(p.sequence(), payload.0) {
+                        if self.host.connected && !self.endpoint.sleep.active && self.tracker.skipped == skipped {
+                            if let Some(at) = self.mouse_usb.offer(previous, self.tracker.position, f.launched(), self.usb_ready_at) {
+                                self.clock.arm(MOUSE_USB, at - self.clock.now);
+                            }
+                        }
+                        let gap = self.clock.now - self.received_at;
+                        if self.received_at != 0 && gap > self.mouse_max_gap { self.mouse_max_gap = gap; }
+                        self.received_at = self.clock.now;
+                        self.mouse_delivered += 1u64;
+                        if self.reserved { self.hub.scheduled_input(now); }
+                        else { self.hub.periodic_input(now); }
+                        self.refresh_hub();
+                    } else { self.mouse_late += 1u64; }
+                }
+                return;
+            }
+            let random = if self.filled[2] >= 12 { self.random() } else { [0u8; 12] };
+            let duplicates = self.hub.duplicates;
+            let rejected = self.hub.rejected;
+            if let Some(reply) = self.hub.receive(p, now, random) {
+                if reply.kind() == CHALLENGE && self.hub.duplicates == duplicates { self.use_random(2); }
+                let processing = if self.hub.duplicates != duplicates { 0u64 }
+                    else if reply.kind() == CHALLENGE { self.profile.challenge_us }
+                    else { self.profile.verify_us + self.profile.seal_us + self.profile.layout_us };
+                let slotted = self.mouse && self.reserved;
+                let guard = if !slotted { self.hub.turnaround(reply, now) as u64 }
+                    else if reply.kind() == CHALLENGE {
+                        MOUSE_PERIOD + JOIN_SLOT - (self.clock.now - self.mouse_epoch) % MOUSE_PERIOD
+                    } else { ACK_GUARD };
+                let reply_at = if processing < guard { guard } else { processing };
+                self.hub.reply_sent(reply, now +% (reply_at as u32));
+                let derive = if reply.kind() == CHALLENGE && self.hub.duplicates == duplicates {
+                    self.profile.prepare_us
+                } else { 0u64 };
+                let launch = self.clock.now + reply_at;
+                if slotted && reply.kind() == CHALLENGE {
+                    self.usb_ready_at = self.clock.now + processing;
+                    self.join = Join { launch: launch, prepared: self.usb_ready_at, derived: launch + derive };
+                    self.available_at = self.clock.now + RAMP_US;
+                } else {
+                    // A poll can collect an already submitted report while
+                    // the CPU is busy preparing the new session.
+                    self.usb_ready_at = launch + derive;
+                    self.available_at = launch + (if derive > SEND_US { derive } else { SEND_US }) + RAMP_US;
+                }
+                self.air.launch(inout self.clock, reply, f.channel, reply_at, TX_DBM);
+            } else {
+                self.usb_ready_at = self.clock.now + self.profile.verify_us;
+                self.available_at = self.usb_ready_at + RAMP_US;
+            }
+            if self.hub.rejected == rejected { self.endpoint.sleep.heard(now); }
+            self.refresh_hub();
+        }
+    }
+
+    fn tick(inout self, slot: usize) {
+        if slot < RETRY { self.sample(slot); }
+        else if slot < HUB_TIMER { self.transmit(slot - RETRY); }
+        else if slot == HUB_TIMER {
+            self.hub.advance(self.clock.now as u32);
+            self.refresh_hub();
+        } else if slot == USB_TIMER {
+            self.host.scheduled = false;
+            if let Some(packet) = self.endpoint.next(inout self.hub.keys.usb) {
+                self.endpoint.accepted(inout self.hub.keys.usb, packet);
+                self.host.emit(packet.state, self.clock.now);
+            }
+            self.refresh_hub();
+        } else if slot == MOUSE_TIMER { self.motion(); }
+        else if slot == MOUSE_USB {
+            if let Some(at) = self.mouse_usb.poll(self.clock.now) {
+                self.clock.arm(MOUSE_USB, at - self.clock.now);
+            }
+            // A report from before a quick off/on can still be queued.
+            if self.clock.now / POLL_US <= self.rate_poll { self.rate_reports = self.mouse_usb.reports; }
+        }
+        else if slot == CHANNEL_TIMER {
+            let blocked = self.air.blocked(self.hub.channel);
+            if self.dongle { self.hub.observe_interference(blocked); }
+            if self.air.blocked(self.hub.channel) { self.clock.arm(CHANNEL_TIMER, CHANNEL_SAMPLE_US as u64); }
+        } else if slot >= FIRST_FLIGHT { self.arrive(slot); }
+        else { self.generated(slot - RNG_TIMER); }
+    }
+
+    pub fn run_until(inout self, time: u64) -> Result[(), Fault] {
+        var last = self.clock.now;
+        var ties = 0usize;
+        loop {
+            let event = self.clock.step(time);
+            let now = self.clock.now;
+            let elapsed = now / 1000u64 - last / 1000u64;
+            self.hub.elapse(if elapsed > u32.MAX as u64 { u32.MAX } else { elapsed as u32 });
+            for side in 0usize..2usize { self.halves[side].meter.advance(now); }
+            if let Some(fault) = self.clock.fault { return Err(fault); }
+            let slot = event ?? return Ok(());
+            if last == now { ties += 1usize; } else { ties = 0; }
+            if ties > 128 { self.clock.fail(Fault.Stalled); return Err(Fault.Stalled); }
+            last = now;
+            self.tick(slot);
+        }
+    }
+
+    pub fn until(inout self, time: u64) can(Panic) {
+        if let Err(_) = self.run_until(time) { panic("simulation failed"); }
+    }
+
+    pub fn after(inout self, delay: u64) can(Panic) {
+        let time = checked_add(self.clock.now, delay) ?? panic("time overflow");
+        self.until(time);
+    }
+
+    pub fn bounce(inout self, pos: usize, down: bool) can(Panic) {
+        self.key(pos, down);
+        self.after(190);
+        self.key(pos, !down);
+        self.after(370);
+        self.key(pos, down);
+    }
+
+    pub fn release_all(inout self) {
+        for pos in 0usize..42usize { self.key(pos, false); }
+    }
+}

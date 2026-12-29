@@ -1,0 +1,505 @@
+// Dongle HID Feature Report 3, 4 & optional 6 diagnostics: identity checks, parsing, and formatting.
+
+import std.alloc.str.{StrBuf};
+import std.core.storage.{MemErr};
+import std.core.text.{slice_eq, slice_starts_with, slice_ends_with};
+
+pub const BUS_USB: u32 = 0x03u32;
+pub const DONGLE_VID: u16 = 0x1209u16;
+pub const DONGLE_PID: u16 = 0x0001u16;
+pub const PRODUCT_NAME: Slice[u8] = "DerpPeripherals Dongle";
+pub const USBHID_NAME: Slice[u8] = "DerpPeripherals DerpPeripherals Dongle";
+
+pub const REPORT_ID_DIAGNOSTIC: u8 = 3u8;
+pub const REPORT_DATA_LEN: usize = 36usize;
+pub const FEATURE_REPORT_LEN: usize = 1usize + REPORT_DATA_LEN;
+pub const REPORT_ID_STACK_USED: u8 = 4u8;
+pub const STACK_REPORT_DATA_LEN: usize = 4usize;
+pub const STACK_FEATURE_REPORT_LEN: usize = 5usize;
+pub const REPORT_ID_HALVES: u8 = 6u8;
+pub const HALVES_REPORT_VERSION: u8 = 1u8;
+pub const HALVES_HEADER_LEN: usize = 4usize;
+pub const HALF_RECORD_LEN: usize = 28usize;
+pub const HALVES_REPORT_DATA_LEN: usize = 60usize;
+pub const HALVES_FEATURE_REPORT_LEN: usize = 1usize + HALVES_REPORT_DATA_LEN;
+pub const MAX_STACK_BYTES: u32 = 16384u32;
+pub const REPORT_VERSION: u8 = 2u8;
+pub const MAX_REPORT_DESC_SIZE: usize = 4096usize;
+
+pub const HALF_AGE_UNKNOWN: u32 = 0xFFFFFFFFu32;
+pub const HALF_BATTERY_UNKNOWN: u16 = 0u16;
+pub const HALF_TX_DBM_UNKNOWN: u8 = 255u8;
+pub const HALF_PERCENT_UNKNOWN: u8 = 255u8;
+
+pub const HALF_FLAG_USB_VBUS: u8 = 1u8;
+pub const HALF_FLAG_HAS_TELEMETRY: u8 = 2u8;
+
+pub const STATE_MOUNTED: u8 = 1u8;
+pub const STATE_READY: u8 = 2u8;
+pub const STATE_BOOT: u8 = 4u8;
+pub const STATE_SUSPENDED: u8 = 8u8;
+pub const STATE_RESYNC: u8 = 16u8;
+pub const STATE_PENDING: u8 = 32u8;
+pub const STATE_STOP_RADIO: u8 = 64u8;
+pub const STATE_WAKE_ALLOWED: u8 = 128u8;
+
+pub struct DeviceInfo {
+    pub bustype: u32,
+    pub vendor: u16,
+    pub product: u16,
+}
+
+pub struct HalfReport {
+    pub accepted: u32,
+    pub duplicates: u32,
+    pub expired: u32,
+    pub last_state_age_ms: u32,
+    pub sample_age_ms: u32,
+    pub battery_mv: u16,
+    pub half_tx_dbm: u8,
+    pub reply_dbm: u8,
+    pub flags: u8,
+    pub estimated_percent: u8,
+    pub reset_flags: u16,
+}
+
+pub struct HalvesReport {
+    pub version: u8,
+    pub left: HalfReport,
+    pub right: HalfReport,
+}
+
+pub struct DiagnosticReport {
+    pub version: u8,
+    pub channel: u8,
+    pub usb_state: u8,
+    pub fault_reason: u8,
+    pub uptime_ms: u32,
+    pub accepted: u32,
+    pub duplicates: u32,
+    pub expired: u32,
+    pub rejected: u32,
+    pub radio_errors: u32,
+    pub usb_overflows: u32,
+    pub reset_reason: u32,
+    pub stack_used: u32,
+    pub halves: Option[HalvesReport],
+}
+
+pub enum DiagError {
+    OsError(i32),
+    WrongBus(u32),
+    WrongVidPid(u16, u16),
+    WrongProductName,
+    MissingDiagnosticDescriptor,
+    ShortFeatureReport(usize, usize),
+    WrongReportId(u8, u8),
+    InvalidPayloadLength(usize, usize),
+    UnsupportedVersion(u8),
+    StackUsedOutOfRange(u32),
+    InvalidHalvesReport,
+}
+
+// Require an explicit /dev/hidrawN path (one or more ASCII digits, nothing else).
+pub fn validate_hidraw_path(path: Slice[u8]) -> bool {
+    let prefix = "/dev/hidraw";
+    if path.len() <= prefix.len() || path.len() > 24usize {
+        return false;
+    }
+    if !slice_starts_with(path, prefix) {
+        return false;
+    }
+    for i in prefix.len()..path.len() {
+        let b = path[i];
+        if b < '0' || b > '9' {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Linux usbhid formats hid->name as "<Manufacturer> <Product>", while some stacks
+// expose "<Product>" directly. Match only the exact dongle strings because VID/PID
+// 0x1209:0x0001 is a shared pid.codes local-test pair.
+pub fn is_dongle_name(raw_name: Slice[u8]) -> bool {
+    var end = raw_name.len();
+    while end > 0usize && raw_name[end - 1usize] == 0u8 {
+        end -= 1usize;
+    }
+    let trimmed = raw_name[..end];
+    return slice_eq(trimmed, USBHID_NAME) || slice_eq(trimmed, PRODUCT_NAME);
+}
+
+// This utility speaks to one known firmware version with a shared test PID.
+// Require its complete vendor collection (Feature Report 3: 36 bytes,
+// Feature Report 4: 4 bytes), including the end marker. The stack test
+// checks these bytes against the real TinyUSB descriptor.
+pub fn has_diagnostic_feature_report(desc: Slice[u8]) -> bool {
+    let collection: [u8; 31] = [
+        0x06, 0x00, 0xff, 0x09, 0x01, 0xa1, 0x01,
+        0x85, REPORT_ID_DIAGNOSTIC,
+        0x09, 0x02, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08,
+        0x95, REPORT_DATA_LEN as u8, 0xb1, 0x02,
+        0x85, REPORT_ID_STACK_USED,
+        0x09, 0x03, 0x95, STACK_REPORT_DATA_LEN as u8, 0xb1, 0x02,
+        0xc0,
+    ];
+    return slice_ends_with(desc, collection[..]);
+}
+
+pub fn verify_identity(info: DeviceInfo, name: Slice[u8], report_desc: Slice[u8]) -> Result[(), DiagError] {
+    if info.bustype != BUS_USB {
+        return Err(DiagError.WrongBus(info.bustype));
+    }
+    if info.vendor != DONGLE_VID || info.product != DONGLE_PID {
+        return Err(DiagError.WrongVidPid(info.vendor, info.product));
+    }
+    if !is_dongle_name(name) {
+        return Err(DiagError.WrongProductName);
+    }
+    if !has_diagnostic_feature_report(report_desc) {
+        return Err(DiagError.MissingDiagnosticDescriptor);
+    }
+    return Ok(());
+}
+
+fn read_u16_le(data: Slice[u8], offset: usize) -> u16 {
+    return (data[offset] as u16)
+        | ((data[offset + 1usize] as u16) << 8u16);
+}
+
+fn read_u32_le(data: Slice[u8], offset: usize) -> u32 {
+    return (data[offset] as u32)
+        | ((data[offset + 1usize] as u32) << 8u32)
+        | ((data[offset + 2usize] as u32) << 16u32)
+        | ((data[offset + 3usize] as u32) << 24u32);
+}
+
+// Parse the 36-byte payload produced by board/dongle.derp diagnostic().
+pub fn parse_report(data: Slice[u8]) -> Result[DiagnosticReport, DiagError] {
+    if data.len() != REPORT_DATA_LEN {
+        return Err(DiagError.InvalidPayloadLength(REPORT_DATA_LEN, data.len()));
+    }
+    if data[0usize] != REPORT_VERSION {
+        return Err(DiagError.UnsupportedVersion(data[0usize]));
+    }
+    return Ok(DiagnosticReport {
+        version: data[0usize],
+        channel: data[1usize],
+        usb_state: data[2usize],
+        fault_reason: data[3usize],
+        uptime_ms: read_u32_le(data, 4usize),
+        accepted: read_u32_le(data, 8usize),
+        duplicates: read_u32_le(data, 12usize),
+        expired: read_u32_le(data, 16usize),
+        rejected: read_u32_le(data, 20usize),
+        radio_errors: read_u32_le(data, 24usize),
+        usb_overflows: read_u32_le(data, 28usize),
+        reset_reason: read_u32_le(data, 32usize),
+        stack_used: 0u32,
+        halves: None,
+    });
+}
+
+// Byte zero of the HIDIOCGFEATURE response must be report ID 3.
+pub fn parse_feature_response(raw: Slice[u8]) -> Result[DiagnosticReport, DiagError] {
+    if raw.len() != FEATURE_REPORT_LEN {
+        return Err(DiagError.ShortFeatureReport(FEATURE_REPORT_LEN, raw.len()));
+    }
+    if raw[0usize] != REPORT_ID_DIAGNOSTIC {
+        return Err(DiagError.WrongReportId(REPORT_ID_DIAGNOSTIC, raw[0usize]));
+    }
+    return parse_report(raw[1usize..FEATURE_REPORT_LEN]);
+}
+
+// Parse the 4-byte little-endian dp_stack_used() payload from Feature Report 4.
+pub fn parse_stack_used(data: Slice[u8]) -> Result[u32, DiagError] {
+    if data.len() != STACK_REPORT_DATA_LEN {
+        return Err(DiagError.InvalidPayloadLength(STACK_REPORT_DATA_LEN, data.len()));
+    }
+    let used = read_u32_le(data, 0usize);
+    if used > MAX_STACK_BYTES {
+        return Err(DiagError.StackUsedOutOfRange(used));
+    }
+    return Ok(used);
+}
+
+// Parse a 5-byte HIDIOCGFEATURE response (byte 0 = report ID 4, bytes 1..5 = u32 LE).
+pub fn parse_stack_feature_response(raw: Slice[u8]) -> Result[u32, DiagError] {
+    if raw.len() != STACK_FEATURE_REPORT_LEN {
+        return Err(DiagError.ShortFeatureReport(STACK_FEATURE_REPORT_LEN, raw.len()));
+    }
+    if raw[0usize] != REPORT_ID_STACK_USED {
+        return Err(DiagError.WrongReportId(REPORT_ID_STACK_USED, raw[0usize]));
+    }
+    return parse_stack_used(raw[1usize..STACK_FEATURE_REPORT_LEN]);
+}
+
+fn is_valid_tx_dbm(dbm: u8) -> bool {
+    return dbm == 0u8 || dbm == 4u8 || dbm == 8u8;
+}
+
+fn parse_half_record(data: Slice[u8], offset: usize) -> Result[HalfReport, DiagError] {
+    let flags = data[offset + 24usize];
+    if flags != 0 && flags != HALF_FLAG_HAS_TELEMETRY && flags != (HALF_FLAG_HAS_TELEMETRY | HALF_FLAG_USB_VBUS) {
+        return Err(DiagError.InvalidHalvesReport);
+    }
+    let half_tx_dbm = data[offset + 22usize];
+    if half_tx_dbm != HALF_TX_DBM_UNKNOWN && !is_valid_tx_dbm(half_tx_dbm) {
+        return Err(DiagError.InvalidHalvesReport);
+    }
+    let reply_dbm = data[offset + 23usize];
+    if !is_valid_tx_dbm(reply_dbm) {
+        return Err(DiagError.InvalidHalvesReport);
+    }
+    let estimated_percent = data[offset + 25usize];
+    if estimated_percent != HALF_PERCENT_UNKNOWN && estimated_percent > 100u8 {
+        return Err(DiagError.InvalidHalvesReport);
+    }
+    return Ok(HalfReport {
+        accepted: read_u32_le(data, offset),
+        duplicates: read_u32_le(data, offset + 4usize),
+        expired: read_u32_le(data, offset + 8usize),
+        last_state_age_ms: read_u32_le(data, offset + 12usize),
+        sample_age_ms: read_u32_le(data, offset + 16usize),
+        battery_mv: read_u16_le(data, offset + 20usize),
+        half_tx_dbm: half_tx_dbm,
+        reply_dbm: reply_dbm,
+        flags: flags,
+        estimated_percent: estimated_percent,
+        reset_flags: read_u16_le(data, offset + 26usize),
+    });
+}
+
+// Parse the 60-byte payload from optional Feature Report 6 (per-half diagnostics).
+pub fn parse_halves_report(data: Slice[u8]) -> Result[HalvesReport, DiagError] {
+    if data.len() != HALVES_REPORT_DATA_LEN {
+        return Err(DiagError.InvalidPayloadLength(HALVES_REPORT_DATA_LEN, data.len()));
+    }
+    if data[0usize] != HALVES_REPORT_VERSION {
+        return Err(DiagError.UnsupportedVersion(data[0usize]));
+    }
+    if data[1usize] != 0u8 || data[2usize] != 0u8 || data[3usize] != 0u8 {
+        return Err(DiagError.InvalidHalvesReport);
+    }
+    let left = try parse_half_record(data, HALVES_HEADER_LEN);
+    let right = try parse_half_record(data, HALVES_HEADER_LEN + HALF_RECORD_LEN);
+    return Ok(HalvesReport {
+        version: data[0usize],
+        left: left,
+        right: right,
+    });
+}
+
+// Parse a 61-byte HIDIOCGFEATURE response (byte 0 = report ID 6, bytes 1..61 = payload).
+pub fn parse_halves_feature_response(raw: Slice[u8]) -> Result[HalvesReport, DiagError] {
+    if raw.len() != HALVES_FEATURE_REPORT_LEN {
+        return Err(DiagError.ShortFeatureReport(HALVES_FEATURE_REPORT_LEN, raw.len()));
+    }
+    if raw[0usize] != REPORT_ID_HALVES {
+        return Err(DiagError.WrongReportId(REPORT_ID_HALVES, raw[0usize]));
+    }
+    return parse_halves_report(raw[1usize..HALVES_FEATURE_REPORT_LEN]);
+}
+
+pub fn has_boot_feature(desc: Slice[u8]) -> bool {
+    let update: [u8; 23] = [
+        0x06, 0x00, 0xff, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x05, 0x09, 0x05,
+        0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x20, 0xb1, 0x02, 0xc0,
+    ];
+    return has_diagnostic_feature_report(desc) && slice_ends_with(desc[..desc.len() - 31usize], update[..]);
+}
+
+pub fn has_halves_feature(desc: Slice[u8]) -> bool {
+    let halves: [u8; 23] = [
+        0x06, 0x00, 0xff, 0x09, 0x06, 0xa1, 0x01, 0x85, REPORT_ID_HALVES, 0x09, 0x07,
+        0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, HALVES_REPORT_DATA_LEN as u8, 0xb1, 0x02, 0xc0,
+    ];
+    if has_boot_feature(desc) {
+        return slice_ends_with(desc[..desc.len() - 54usize], halves[..]);
+    }
+    if has_diagnostic_feature_report(desc) {
+        return slice_ends_with(desc[..desc.len() - 31usize], halves[..]);
+    }
+    return false;
+}
+
+fn identify_caps[linear D](inout dev: D, require_boot: bool) -> Result[bool, DiagError]
+    can(D.raw_info, D.raw_name, D.report_descriptor) {
+    let info = try dev.raw_info();
+
+    var name_buf = [0u8; 256];
+    let name_len = try dev.raw_name((inout name_buf).as_mut_slice());
+
+    var desc_buf = [0u8; MAX_REPORT_DESC_SIZE];
+    let desc_len = try dev.report_descriptor((inout desc_buf).as_mut_slice());
+
+    ensure(name_len <= name_buf.len(), DiagError.WrongProductName);
+    ensure(desc_len <= desc_buf.len(), DiagError.MissingDiagnosticDescriptor);
+    let desc = desc_buf[..desc_len];
+    try verify_identity(info, name_buf[..name_len], desc);
+    ensure(!require_boot || has_boot_feature(desc), DiagError.MissingDiagnosticDescriptor);
+    return Ok(has_halves_feature(desc));
+}
+
+pub fn identify[linear D](inout dev: D, require_boot: bool) -> Result[(), DiagError]
+    can(D.raw_info, D.raw_name, D.report_descriptor) {
+    let _ = try identify_caps(inout dev, require_boot);
+    return Ok(());
+}
+
+// Generic reader: verifies device identity before issuing GET_REPORT for Feature IDs 3, 4,
+// and optional Feature ID 6 when advertised in the HID report descriptor.
+pub fn read_diagnostic[linear D](inout dev: D) -> Result[DiagnosticReport, DiagError]
+    can(D.raw_info, D.raw_name, D.report_descriptor, D.get_feature_report) {
+    let has_halves = try identify_caps(inout dev, false);
+
+    var feature_buf = [0u8; FEATURE_REPORT_LEN];
+    feature_buf[0usize] = REPORT_ID_DIAGNOSTIC;
+    let got = try dev.get_feature_report((inout feature_buf).as_mut_slice());
+    ensure(got == feature_buf.len(), DiagError.ShortFeatureReport(feature_buf.len(), got));
+    var report = try parse_feature_response(feature_buf[..]);
+
+    var stack_buf = [0u8; STACK_FEATURE_REPORT_LEN];
+    stack_buf[0usize] = REPORT_ID_STACK_USED;
+    let stack_got = try dev.get_feature_report((inout stack_buf).as_mut_slice());
+    ensure(stack_got == stack_buf.len(), DiagError.ShortFeatureReport(stack_buf.len(), stack_got));
+    report.stack_used = try parse_stack_feature_response(stack_buf[..]);
+
+    if has_halves {
+        var halves_buf = [0u8; HALVES_FEATURE_REPORT_LEN];
+        halves_buf[0usize] = REPORT_ID_HALVES;
+        let halves_got = try dev.get_feature_report((inout halves_buf).as_mut_slice());
+        ensure(halves_got == halves_buf.len(), DiagError.ShortFeatureReport(halves_buf.len(), halves_got));
+        report.halves = Some(try parse_halves_feature_response(halves_buf[..]));
+    }
+    return Ok(report);
+}
+
+fn append_hex_padded(value: u32, digits: usize, inout out: StrBuf) can(Alloc) {
+    let hex = "0123456789abcdef";
+    var i = digits;
+    while i > 0usize {
+        i -= 1usize;
+        let shift = (i as u32) * 4u32;
+        let nib = ((value >> shift) & 0xFu32) as usize;
+        out.write_byte(hex[nib]);
+    }
+}
+
+fn append_flags(value: u32, masks: Slice[u32], names: Slice[Slice[u8]], inout out: StrBuf) can(Alloc) {
+    var unknown = value;
+    var first = true;
+    for i in 0usize..masks.len() {
+        if value & masks[i] == 0 { continue; }
+        if !first { out.append(","); }
+        out.append(names[i]);
+        first = false;
+        unknown &= ~masks[i];
+    }
+    if unknown != 0 {
+        if !first { out.append(","); }
+        out.append("unknown");
+    } else if first { out.append("none"); }
+}
+
+fn format_half(label: Slice[u8], half: HalfReport, inout out: StrBuf) can(Alloc) {
+    let has_telemetry = (half.flags & HALF_FLAG_HAS_TELEMETRY) != 0u8;
+    out.append(label);
+    out.append(":\n");
+    if has_telemetry {
+        out.append("  telemetry: present\n");
+    } else {
+        out.append("  telemetry: none\n");
+    }
+    out.append("  accepted: "); out.write_u64(half.accepted as u64); out.append("\n");
+    out.append("  duplicates: "); out.write_u64(half.duplicates as u64); out.append("\n");
+    out.append("  expired: "); out.write_u64(half.expired as u64); out.append("\n");
+    if half.last_state_age_ms == HALF_AGE_UNKNOWN {
+        out.append("  last_state_age: unknown\n");
+    } else {
+        out.append("  last_state_age: "); out.write_u64(half.last_state_age_ms as u64); out.append(" ms\n");
+    }
+    if !has_telemetry || half.sample_age_ms == HALF_AGE_UNKNOWN {
+        out.append("  sample_age: unknown\n");
+    } else {
+        out.append("  sample_age: "); out.write_u64(half.sample_age_ms as u64); out.append(" ms\n");
+    }
+    if !has_telemetry || half.battery_mv == HALF_BATTERY_UNKNOWN {
+        out.append("  battery: unknown\n");
+    } else {
+        out.append("  battery: "); out.write_u64(half.battery_mv as u64); out.append(" mV\n");
+    }
+    if !has_telemetry || (half.flags & HALF_FLAG_USB_VBUS) != 0 || half.battery_mv == 0 || half.estimated_percent == HALF_PERCENT_UNKNOWN {
+        out.append("  estimated_percent: unknown\n");
+    } else {
+        out.append("  estimated_percent: "); out.write_u64(half.estimated_percent as u64); out.append("%\n");
+    }
+    if !has_telemetry {
+        out.append("  usb_vbus: unknown\n");
+    } else if (half.flags & HALF_FLAG_USB_VBUS) != 0u8 {
+        out.append("  usb_vbus: present\n");
+    } else {
+        out.append("  usb_vbus: absent\n");
+    }
+    if !has_telemetry || half.half_tx_dbm == HALF_TX_DBM_UNKNOWN {
+        out.append("  half_tx_power: unknown\n");
+    } else {
+        out.append("  half_tx_power: "); out.write_u64(half.half_tx_dbm as u64); out.append(" dBm\n");
+    }
+    out.append("  reply_power: "); out.write_u64(half.reply_dbm as u64); out.append(" dBm\n");
+    out.append("  flags: 0x"); append_hex_padded(half.flags as u32, 2usize, inout out); out.append("\n");
+    if !has_telemetry || half.reset_flags == 0xffff {
+        out.append("  reset_flags: unknown\n");
+    } else {
+        out.append("  reset_flags: 0x"); append_hex_padded(half.reset_flags as u32, 4usize, inout out); out.append(" (");
+        let causes = [1u32, 2u32, 4u32, 8u32];
+        let labels = ["pin", "watchdog", "software", "lockup"];
+        append_flags(half.reset_flags as u32, causes[..], labels[..], inout out);
+        out.append(")\n");
+    }
+}
+
+pub fn format_report(report: DiagnosticReport, inout out: StrBuf) -> Result[(), MemErr] can(Alloc) {
+    let freq_mhz = 2400u32 + (report.channel as u32);
+    out.append("version: "); out.write_u64(report.version as u64); out.append("\n");
+    out.append("channel: "); out.write_u64(report.channel as u64); out.append(" ("); out.write_u64(freq_mhz as u64); out.append(" MHz)\n");
+    out.append("usb_state: 0x"); append_hex_padded(report.usb_state as u32, 2usize, inout out); out.append(" (");
+    let usb = [STATE_MOUNTED as u32, STATE_READY as u32, STATE_BOOT as u32, STATE_SUSPENDED as u32,
+        STATE_RESYNC as u32, STATE_PENDING as u32, STATE_STOP_RADIO as u32, STATE_WAKE_ALLOWED as u32];
+    let states = ["mounted", "ready", "boot", "suspended", "resync", "pending", "stop_radio", "wake_allowed"];
+    append_flags(report.usb_state as u32, usb[..], states[..], inout out);
+    out.append(")\n");
+    out.append("reset_reason: 0x"); append_hex_padded(report.reset_reason, 8usize, inout out); out.append(" (");
+    let causes = [1u32, 2u32, 4u32, 8u32, 0x10000u32, 0x20000u32, 0x40000u32, 0x80000u32, 0x100000u32];
+    let labels = ["pin", "watchdog", "software", "lockup", "gpio", "lpcomp", "debug", "nfc", "vbus"];
+    append_flags(report.reset_reason, causes[..], labels[..], inout out);
+    out.append(")\n");
+    if report.fault_reason == 0u8 {
+        out.append("fault_reason: 0x00 (none)\n");
+    } else if report.fault_reason == 0xFFu8 {
+        out.append("fault_reason: 0xff (trap)\n");
+    } else if report.fault_reason == 0xFEu8 {
+        out.append("fault_reason: 0xfe (firmware_exit)\n");
+    } else {
+        out.append("fault_reason: 0x"); append_hex_padded(report.fault_reason as u32, 2usize, inout out); out.append(" (ipsr)\n");
+    }
+    out.append("uptime_ms: "); out.write_u64(report.uptime_ms as u64); out.append("\n");
+    out.append("accepted: "); out.write_u64(report.accepted as u64); out.append("\n");
+    out.append("duplicates: "); out.write_u64(report.duplicates as u64); out.append("\n");
+    out.append("expired: "); out.write_u64(report.expired as u64); out.append("\n");
+    out.append("rejected: "); out.write_u64(report.rejected as u64); out.append("\n");
+    out.append("radio_errors: "); out.write_u64(report.radio_errors as u64); out.append("\n");
+    out.append("usb_overflows: "); out.write_u64(report.usb_overflows as u64); out.append("\n");
+    out.append("stack_used: "); out.write_u64(report.stack_used as u64); out.append(" / "); out.write_u64(MAX_STACK_BYTES as u64); out.append(" bytes\n");
+    match report.halves {
+        Some(h) => {
+            out.append("halves_version: "); out.write_u64(h.version as u64); out.append("\n");
+            format_half("left_half", h.left, inout out);
+            format_half("right_half", h.right, inout out);
+        },
+        None => {},
+    }
+    try out.check_failed();
+    return Ok(());
+}

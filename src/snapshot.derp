@@ -1,0 +1,15 @@
+// Relative microseconds in the second encrypted STATE word. A queued
+// switch can precede its anchor. Wrapping subtraction works in either
+// direction without depending on the two devices having a common epoch.
+pub const RESYNC_US: u32 = 8000000u32;
+// Keep the sampling hint through a complete tap backlog plus one exchange.
+pub const BACKLOG_US: u32 = 400000u32;
+pub const MAX_AGE_US: u32 = BACKLOG_US + 8000u32;
+
+pub fn occurred(offset: u32, anchor: u32, now: u32) -> Option[u32] {
+    if now -% anchor > RESYNC_US + MAX_AGE_US { return None; }
+    let sampled = anchor +% offset;
+    // Outliers are not evidence of order. Never use a sender's clock
+    // for a lease, a retry deadline, or deciding whether a frame is fresh.
+    return if now -% sampled < MAX_AGE_US { Some(sampled) } else { None };
+}

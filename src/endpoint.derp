@@ -1,0 +1,88 @@
+import hid.{Output, Report};
+import standby.{Standby};
+
+// The endpoint serializes one physical USB transaction per poll. A host in
+// boot protocol receives an unnumbered 6KRO report and no consumer traffic.
+pub struct Transfer {
+    pub id: u32,
+    pub len: u32,
+    pub bytes: [u8; 15],
+    pub state: Report,
+}
+
+pub struct Endpoint {
+    pub sent: Report,
+    pub boot: bool = false,
+    pub sleep: Standby,
+    keyboard_sync: bool = false,
+    media_sync: bool = false,
+}
+
+impl Endpoint {
+    pub fn new() -> Endpoint { return Endpoint { sent: Report.empty(), sleep: Standby.new(), ..default }; }
+
+    pub fn suspend(inout self, queue: Output, allow: bool, now: u32, pressed: bool) {
+        // An already delivered modifier is part of the baseline. Discarding
+        // a new Ctrl+I tap just because Ctrl predates suspend loses the I.
+        let drained = queue.count == 0 && self.sent.mods == queue.current.mods
+            && self.sent.keys == queue.current.keys && (self.boot || self.sent.media == queue.current.media);
+        let clean = (drained || pressed && self.sent == Report.empty()) && !self.keyboard_sync && !self.media_sync;
+        self.sleep = Standby.begin(now, allow, clean, queue.overflows);
+    }
+
+    pub fn resume(inout self, inout queue: Output, boot: bool, now: u32) {
+        // A short tap can be completely over by the first resumed poll.
+        // Continue exactly the existing queue on a timely, authorized wake.
+        if self.boot == boot && self.sleep.retain(now, queue.overflows) {
+            self.sleep = Standby.new();
+        } else { self.reconnect(inout queue, boot); }
+    }
+
+    pub fn reconnect(inout self, inout queue: Output, boot: bool) {
+        self.sleep = Standby.new();
+        self.boot = boot;
+        self.sent = Report.empty();
+        self.keyboard_sync = true;
+        self.media_sync = !boot;
+        queue.resync();
+    }
+
+    pub fn next(self, inout queue: Output) -> Option[Transfer] {
+        if self.sleep.active { return None; }
+        while queue.count != 0 {
+            let item = try queue.peek();
+            var state = self.sent;
+            if self.keyboard_sync || item.mods != self.sent.mods || item.keys != self.sent.keys {
+                state.mods = item.mods;
+                state.keys = item.keys;
+                if self.boot {
+                    let six = item.boot();
+                    var bytes = [0u8; 15];
+                    for i in 0usize..8usize { bytes[i] = six[i]; }
+                    return Some(Transfer { id: 0, len: 8, bytes: bytes, state: state });
+                }
+                return Some(Transfer { id: 1, len: 15, bytes: item.keyboard(), state: state });
+            }
+            if !self.boot && (self.media_sync || item.media != self.sent.media) {
+                state.media = item.media;
+                var bytes = [0u8; 15];
+                bytes[0] = item.media;
+                return Some(Transfer { id: 2, len: 1, bytes: bytes, state: state });
+            }
+            let _ = queue.pop();
+        }
+        return None;
+    }
+
+    // Consume only after the backend has accepted this transfer. A busy
+    // endpoint leaves both the previous state and the queue untouched.
+    pub fn accepted(inout self, inout queue: Output, packet: Transfer) {
+        self.sent = packet.state;
+        if packet.id == 2 { self.media_sync = false; } else { self.keyboard_sync = false; }
+        let item = queue.peek() ?? return;
+        if !self.keyboard_sync && !self.media_sync && item.mods == self.sent.mods
+            && item.keys == self.sent.keys && (self.boot || item.media == self.sent.media) {
+            let _ = queue.pop();
+        }
+    }
+}

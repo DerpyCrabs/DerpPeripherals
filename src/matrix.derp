@@ -1,0 +1,112 @@
+import timebase.{NEVER, remaining};
+
+pub const ALL_KEYS: u32 = 0x1fffffu32;
+pub const PRESS_US: u32 = 5000u32;
+pub const RELEASE_US: u32 = 5000u32;
+pub const SAMPLE_US: u32 = 1000u32;
+static_assert(PRESS_US % SAMPLE_US == 0 && RELEASE_US % SAMPLE_US == 0);
+static_assert(PRESS_US / SAMPLE_US <= 255 && RELEASE_US / SAMPLE_US <= 255);
+
+// Physical D1..D6 order. The upper port number bit selects P1.
+pub const COLUMNS: [u8; 6] = [3u8, 28u8, 29u8, 4u8, 5u8, 43u8];
+pub const ROWS: [u8; 4] = [47u8, 46u8, 45u8, 44u8];
+
+pub fn side_of(pos: usize) -> usize
+    requires(pos < 42usize)
+    ensures(result < 2usize)
+{
+    if pos < 36usize { return (pos % 12usize) / 6usize; }
+    return (pos - 36usize) / 3usize;
+}
+
+pub fn position(side: usize, index: usize) -> usize
+    requires(side < 2usize && index < 21usize)
+    ensures(result < 42usize)
+{
+    if index < 18usize { return index / 6usize * 12usize + side * 6usize + index % 6usize; }
+    return 36usize + side * 3usize + index - 18usize;
+}
+
+// Both GPIO implementations sample four active-high row bits per column.
+// Inactive thumb intersections are filtered before debounce and transmission.
+pub fn scan(side: usize, columns: [u8; 6]) -> u32
+    requires(side < 2usize)
+    ensures(result <= ALL_KEYS)
+{
+    var mask = 0u32;
+    for pin in 0usize..6usize invariant(mask <= ALL_KEYS) {
+        let col = if side == 0 { pin } else { 5usize - pin };
+        for row in 0usize..4usize invariant(mask <= ALL_KEYS) {
+            if (columns[pin] & (1u8 << (row as u32))) == 0 { continue; }
+            var index = row * 6usize + col;
+            if row == 3 {
+                if pin < 3 { continue; }
+                index = if side == 0 { 15usize + col } else { 18usize + col };
+            }
+            mask |= 1u32 << (index as u32);
+        }
+    }
+    return mask;
+}
+
+pub struct Scanner
+    invariant(self.stable <= 0x1fffffu32 && self.raw <= 0x1fffffu32 && self.counting <= 0x1fffffu32)
+{
+    pub stable: u32 = 0u32,
+    pub raw: u32 = 0u32,
+    pub settled_at: u32 = 0u32,
+    counters: [u8; 21] = [0u8; 21],
+    counting: u32 = 0u32,
+    tick: u32 = 0u32,
+    next: u32 = NEVER,
+}
+
+impl Scanner {
+    pub fn new() -> Scanner { return Scanner { ..default }; }
+
+    pub fn sample(inout self, side: usize, columns: [u8; 6], now: u32) -> bool
+        requires(side < 2usize)
+        ensures(self.stable <= ALL_KEYS && self.raw <= ALL_KEYS && self.counting <= ALL_KEYS)
+    {
+        let value = scan(side, columns);
+        let before = self.stable;
+        // Keep the 1 ms scan grid across short IRQ delays. After a missed
+        // period restart from the actual read, never invent a GPIO sample.
+        let elapsed = now -% self.tick;
+        self.tick = if self.next != NEVER && elapsed >= SAMPLE_US && elapsed < 2u32 * SAMPLE_US {
+            self.tick +% SAMPLE_US
+        } else { now };
+        self.raw = value;
+        let opposite = value ^ before;
+        let pending = opposite | self.counting;
+        // ZMK v0.3 integrator. A matching read removes one count. The
+        // first opposite read starts the interval, the sixth confirms it.
+        if pending != 0 {
+            for index in 0usize..21usize
+                invariant(self.stable <= ALL_KEYS && self.raw <= ALL_KEYS && self.counting <= ALL_KEYS)
+            {
+                let bit = 1u32 << (index as u32);
+                if (pending & bit) == 0 { continue; }
+                if (opposite & bit) == 0 {
+                    if self.counters[index] > 0u8 { self.counters[index] -= 1u8; }
+                    if self.counters[index] == 0 { self.counting &= ~bit; }
+                    continue;
+                }
+                let limit = if (value & bit) != 0 { PRESS_US } else { RELEASE_US };
+                if self.counters[index] < (limit / SAMPLE_US) as u8 {
+                    self.counters[index] += 1u8;
+                    self.counting |= bit;
+                } else {
+                    self.counters[index] = 0;
+                    self.counting &= ~bit;
+                    self.stable ^= bit;
+                }
+            }
+        }
+        if self.stable != before { self.settled_at = self.tick; }
+        self.next = if (self.stable | self.counting) == 0 { NEVER } else { remaining(now, self.tick, SAMPLE_US) };
+        return self.stable != before;
+    }
+
+    pub fn delay(self) -> u32 { return self.next; }
+}

@@ -1,0 +1,194 @@
+// Linux accounting only. Durations are unions of intervals. TX and RX are
+// disjoint. Scanning is part of CPU time, ACK listening is part of RX time.
+pub struct Profile {
+    pub sleep_na: u64 = 3160u64,
+    pub off_na: u64 = 400u64,
+    pub cpu_na: u64 = 3300000u64,
+    pub tx_na: u64 = 4800000u64,
+    pub boost_na: u64 = 9600000u64,
+    pub peak_na: u64 = 14800000u64,
+    pub divider_na: u64 = 2500u64,
+    pub adc_extra_na: u64 = 1000000u64,
+    pub adc_us: u64 = 500u64,
+    pub rx_na: u64 = 5200000u64,
+    pub rng_na: u64 = 635000u64,
+    pub board_na: u64 = 10000u64,
+    pub scan_extra_na: u64 = 50000u64,
+    pub crystal_extra_na: u64 = 400000u64,
+    pub scan_us: u64 = 48u64,
+    pub crystal_us: u64 = 350u64,
+    pub rng_start_us: u64 = 128u64,
+    pub rng_byte_us: u64 = 120u64,
+    pub rng_irq_us: u64 = 5u64,
+    // Estimated from Thumb instruction counts. Replace with board measurements.
+    pub seal_us: u64 = 130u64,
+    pub verify_us: u64 = 120u64,
+    pub hello_us: u64 = 350u64,
+    pub challenge_us: u64 = 640u64,
+    pub prepare_us: u64 = 640u64,
+    pub derive_us: u64 = 940u64,
+    pub layout_us: u64 = 35u64,
+}
+
+pub struct Meter {
+    pub elapsed: u64 = 0u64,
+    pub active: u64 = 0u64,
+    pub system_off: u64 = 0u64,
+    pub unplugged: u64 = 0u64,
+    pub tx: u64 = 0u64,
+    pub boost: u64 = 0u64,
+    pub peak: u64 = 0u64,
+    pub samples: u64 = 0u64,
+    pub rx: u64 = 0u64,
+    pub scan: u64 = 0u64,
+    pub wakeups: u64 = 0u64,
+    pub scans: u64 = 0u64,
+    pub attempts: u64 = 0u64,
+    pub retries: u64 = 0u64,
+    pub peripheral: u64 = 0u64,
+    pub crystal: u64 = 0u64,
+    pub crystal_idle: u64 = 0u64,
+    pub rng: u64 = 0u64,
+    pub rng_runs: u64 = 0u64,
+    pub rng_irqs: u64 = 0u64,
+    generating: bool = false,
+    pub powered: bool = true,
+    pub off: bool = false,
+    cpu_until: u64 = 0u64,
+    scan_until: u64 = 0u64,
+    tx_from: u64 = 0u64,
+    tx_until: u64 = 0u64,
+    rx_until: u64 = 0u64,
+    tx_dbm: u8 = 0u8,
+    crystal_until: u64 = 0u64,
+}
+
+fn span(start: u64, stop: u64, end: u64) -> u64 {
+    if start >= stop || start >= end { return 0; }
+    return (if stop < end { stop } else { end }) - start;
+}
+
+impl Meter {
+    pub fn new() -> Meter { return Meter { ..default }; }
+
+    pub fn advance(inout self, now: u64) {
+        let start = self.elapsed;
+        self.elapsed = now;
+        if !self.powered { self.unplugged += now - start; return; }
+        if self.off { self.system_off += now - start; return; }
+        let radio_start = if start < self.tx_from { self.tx_from } else { start };
+        let tx = span(radio_start, now, self.tx_until);
+        let radio = span(radio_start, now, self.rx_until);
+        let scan = span(start, now, self.scan_until);
+        self.tx += tx;
+        if self.tx_dbm != 0 { self.boost += tx; }
+        if self.tx_dbm == 8 { self.peak += tx; }
+        self.rx += radio - tx;
+        self.scan += scan;
+        let hf = span(start, now, self.crystal_until);
+        self.crystal += hf;
+        if self.generating {
+            // RNG is continuous until its last VALRDY event. Its quoted
+            // current already includes the high-frequency clock domain.
+            self.rng += now - start;
+            self.peripheral += now - start;
+        } else {
+            // Scan and HFXO intervals both start at the left endpoint.
+            // Radio is the only interval that can begin later.
+            let prefix = if scan > hf { scan } else { hf };
+            let after = if radio_start > start + prefix { radio_start } else { start + prefix };
+            self.peripheral += prefix + span(after, now, self.rx_until);
+            let cpu = span(start, start + hf, self.cpu_until);
+            let tail = if radio_start > start + cpu { radio_start } else { start + cpu };
+            self.crystal_idle += hf - cpu - span(tail, start + hf, self.rx_until);
+        }
+        self.active += span(start, now, self.cpu_until);
+    }
+
+    pub fn sleep(self) -> u64 { return self.elapsed - self.active - self.system_off - self.unplugged; }
+
+    pub fn cpu(inout self, us: u64) {
+        let end = self.elapsed + us;
+        if self.cpu_until < end { self.cpu_until = end; }
+    }
+
+    pub fn sample(inout self, profile: Profile) {
+        self.scans += 1u64;
+        self.cpu(profile.scan_us);
+        self.scan_until = self.elapsed + profile.scan_us;
+    }
+
+    pub fn rng_start(inout self) {
+        self.generating = true;
+        self.rng_runs += 1u64;
+    }
+
+    pub fn rng_byte(inout self, profile: Profile, full: bool) {
+        self.rng_irqs += 1u64;
+        self.cpu(profile.rng_irq_us);
+        if full { self.generating = false; }
+    }
+
+    pub fn send(inout self, setup: u64, duration: u64, listen: u64, dbm: u8, retry: bool) {
+        self.attempts += 1u64;
+        if retry { self.retries += 1u64; }
+        self.tx_dbm = dbm;
+        self.tx_from = self.elapsed + setup;
+        self.tx_until = self.tx_from + duration;
+        self.rx_until = self.tx_until + listen;
+    }
+
+    pub fn warm(self) -> bool { return self.crystal_until > self.elapsed; }
+    pub fn start_clock(inout self) { self.crystal_until = u64.MAX; }
+    pub fn stop_clock(inout self) { self.crystal_until = self.elapsed; }
+    pub fn stop_after_rx(inout self) { self.crystal_until = self.rx_until; }
+
+    pub fn listening(self, preamble_to_end: u64) -> bool {
+        return self.elapsed >= self.tx_until + preamble_to_end && self.elapsed <= self.rx_until;
+    }
+
+    pub fn free_in(self) -> u64 {
+        return if self.cpu_until > self.elapsed { self.cpu_until - self.elapsed } else { 0u64 };
+    }
+
+    pub fn radio_free_in(self) -> u64 {
+        let end = if self.rx_until > self.cpu_until { self.rx_until } else { self.cpu_until };
+        return if end > self.elapsed { end - self.elapsed } else { 0u64 };
+    }
+
+    pub fn stop_radio(inout self) {
+        self.tx_until = self.elapsed;
+        self.rx_until = self.elapsed;
+    }
+
+    pub fn power(inout self, enabled: bool) {
+        self.powered = enabled;
+        self.generating = false;
+        self.off = false;
+        self.cpu_until = self.elapsed;
+        self.scan_until = self.elapsed;
+        self.stop_radio();
+        self.stop_clock();
+    }
+
+    // One baseline for the powered board. Add only the increments over the
+    // retained System ON baseline while CPU and radio overlap.
+    pub fn average_ua(self, p: Profile) -> f64 {
+        if self.elapsed == 0 { return 0.0f64; }
+        let live = self.elapsed - self.unplugged;
+        let sleep = p.sleep_na as f64;
+        var charge = (live as f64) * (p.board_na as f64);
+        charge += (live as f64) * (p.divider_na as f64);
+        charge += (self.samples as f64) * (p.adc_us as f64) * (p.adc_extra_na as f64);
+        charge += ((live - self.system_off) as f64) * sleep + (self.system_off as f64) * (p.off_na as f64);
+        charge += (self.active as f64) * ((p.cpu_na as f64) - sleep);
+        charge += ((self.tx - self.boost) as f64) * ((p.tx_na as f64) - sleep);
+        charge += ((self.boost - self.peak) as f64) * ((p.boost_na as f64) - sleep);
+        charge += (self.peak as f64) * ((p.peak_na as f64) - sleep);
+        charge += (self.rx as f64) * ((p.rx_na as f64) - sleep);
+        charge += (self.rng as f64) * ((p.rng_na as f64) - sleep);
+        charge += (self.scan as f64) * (p.scan_extra_na as f64);
+        charge += (self.crystal_idle as f64) * (p.crystal_extra_na as f64);
+        return charge / (self.elapsed as f64) / 1000.0f64;
+    }
+}

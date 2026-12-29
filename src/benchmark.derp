@@ -1,0 +1,258 @@
+import std.core.effect.{SeededRng};
+import std.core.slice.{sort_by};
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{println};
+import std.linux.time.{monotonic};
+import simulation.{Simulation};
+import energy.{Profile};
+import calibration.{describe};
+import matrix.{PRESS_US};
+import hid.{Report};
+import layout.{binding};
+import chord_workload.{play, offset};
+import workloads.{gaming};
+
+const N: usize = 1024usize;
+
+struct Distribution {
+    times: [u64; 1024] = [0u64; 1024],
+    n: usize = 0usize,
+}
+
+impl Distribution {
+    fn add(inout self, t: u64) {
+        if self.n >= N { return; }
+        self.times[self.n] = t;
+        self.n += 1usize;
+    }
+
+    fn rank(self, percent: usize) -> u64 {
+        if self.n == 0 { return 0; }
+        return self.times[(self.n * percent - 1usize) / 100usize];
+    }
+
+    fn summarize(inout self, inout line: StrBuf) can(Alloc) {
+        let n = self.n;
+        sort_by::[u64](self.times.as_mut_slice()[..n], |a, b| a < b);
+        let median = self.rank(50);
+        let p95 = self.rank(95);
+        let p99 = self.rank(99);
+        let maximum = self.rank(100);
+        line.write_u64(n as u64); line.append(",");
+        line.write_u64(median); line.append(",");
+        line.write_u64(p95); line.append(",");
+        line.write_u64(p99); line.append(",");
+        line.write_u64(maximum); line.append(",");
+        line.write_u64(p99 - median);
+    }
+}
+
+fn nanos() -> u64 can(Ffi, Panic) {
+    let now = try monotonic() else |e| panic("monotonic clock");
+    return now.as_ns();
+}
+
+enum Workload { Cold, Warm, Idle, IdleMouse, Combo, Mouse, LeftOnly, RightOnly, Noise }
+
+// Each generated sample represents one millisecond of active motion.
+// Ignore gaps between runs and include the final drained USB report.
+fn usb_rate(inout line: StrBuf, reports: u64, sent: u64) can(Alloc) {
+    if sent == 0 { return; }
+    line.append(" usb_mouse_hz=");
+    if let Err(_) = line.push_f64_fixed(1000.0f64 * (reports as f64) / (sent as f64), 2) { return; }
+}
+
+// Match transitions by usage and direction. An unexpected release, duplicate,
+// or a press for the opposite side cannot compensate for a missing event.
+fn workload(name: Slice[u8], seed: u64, profile: Profile, reserved: bool, kind: Workload) -> bool can(Alloc, Block, Ffi, Panic) {
+    let mouse = kind == Workload.Mouse || kind == Workload.LeftOnly || kind == Workload.RightOnly || kind == Workload.IdleMouse;
+    let combo = kind == Workload.Combo;
+    var s = Simulation.new(seed);
+    s.profile = profile;
+    s.reserved = reserved;
+    var timing = SeededRng.new(seed ^ 0xabcdefu64);
+    var press = Distribution { ..default };
+    var release = Distribution { ..default };
+    var measured = Distribution { ..default };
+    if kind == Workload.Noise {
+        s.air.faults.loss = 1000;
+        s.air.faults.ack_loss = 1500;
+        s.air.faults.duplicate = 200;
+        s.air.faults.jitter = 90;
+    }
+    if mouse && kind != Workload.IdleMouse { s.set_mouse(true); }
+    let start = nanos();
+    var extra = 0usize;
+    for i in 0usize..N {
+        if kind == Workload.Cold {
+            s.reset(i % 2usize);
+            s.after(900000000);
+        } else if kind == Workload.Idle || kind == Workload.IdleMouse {
+            // Keep the session in RAM. Start motion just before the user
+            // returns, never generate 15 minutes of artificial background RF.
+            s.set_mouse(false);
+            s.after(900000000);
+            if mouse { s.set_mouse(true); }
+            s.after(9000u64 + timing.next_u64() % 1000u64);
+        }
+        let left = kind == Workload.LeftOnly || kind != Workload.RightOnly && i % 2usize == 0;
+        let pos = if combo { 13usize } else if left { 1usize } else { 8usize };
+        let code = binding(0, pos).code;
+        let begin = s.clock.now;
+        let first = s.host.count;
+        let wall = nanos();
+        s.key(pos, true);
+        let held = if combo { 70000u64 } else { 22000u64 };
+        s.after(held + timing.next_u64() % 1000u64);
+        let up = s.clock.now;
+        s.key(pos, false);
+        s.after(27000u64 + timing.next_u64() % 1000u64);
+        measured.add(nanos() - wall);
+        var seen = false;
+        var ended = false;
+        var j = first;
+        while j < s.host.count {
+            let item = s.host.at(j) ?? panic("unexpected report volume");
+            if item.value.down(code) && !seen {
+                press.add(item.at - begin);
+                seen = true;
+            } else if seen && !ended && item.at >= up && item.value == Report.empty() {
+                release.add(item.at - up);
+                ended = true;
+            } else { extra += 1usize; }
+            j += 1u64;
+        }
+    }
+    s.set_mouse(false);
+    s.after(500000);
+    let elapsed = nanos() - start;
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    out.append(name); out.append(",down_us,");
+    press.summarize(inout out);
+    out.append("\n"); out.append(name); out.append(",up_us,");
+    release.summarize(inout out);
+    out.append("\n"); out.append(name); out.append(",linux_tap_ns,");
+    measured.summarize(inout out);
+    let lost = 2usize * N - press.n - release.n;
+    let retries = s.halves[0].meter.retries + s.halves[1].meter.retries;
+    let typical = press.rank(50);
+    let transport = if typical > PRESS_US as u64 { typical - PRESS_US as u64 } else { 0u64 };
+    try fmt_into(inout out, "\n# {} lost_in_window={} extra={} retries={} collisions={} mouse_rx={} mouse_tx={} max_gap_us={} linux_ns_per_event={} p50_minus_press_debounce_us={}",
+        name, lost, extra, retries, s.air.collisions, s.mouse_delivered, s.mouse_sent, s.mouse_max_gap, elapsed / s.clock.events, transport) else |e| return false;
+    if mouse {
+        try fmt_into(inout out, " mouse_recovered={} mouse_skipped={} mouse_pending={} dx_error={} dy_error={}",
+            s.tracker.recovered, s.tracker.skipped, s.mouse_sent - s.tracker.last as u64,
+            s.movement.x - s.tracker.position.x, s.movement.y - s.tracker.position.y) else |e| return false;
+        let m = s.mouse_usb;
+        try fmt_into(inout out, " usb_mouse_reports={} usb_merged={} usb_split={} usb_max_gap_us={} usb_max_age_us={} usb_dx_error={} usb_dy_error={}",
+            m.reports, m.merged, m.split, m.max_gap, m.max_age, s.movement.x - m.position.x, s.movement.y - m.position.y) else |e| return false;
+        usb_rate(inout out, m.reports, s.mouse_sent);
+    }
+    let text = try out.completed() else |e| return false;
+    println(text);
+    let drained = !s.mouse_usb.pending() && s.mouse_usb.position == s.tracker.position;
+    return drained && s.host.last == Report.empty() && (kind == Workload.Noise || lost + extra == 0);
+}
+
+fn chords(name: Slice[u8], seed: u64, profile: Profile, reserved: bool, enter: bool, staggered: bool) -> bool can(Alloc, Block, Panic) {
+    var first = Distribution { ..default };
+    var full = Distribution { ..default };
+    var late = 0usize;
+    var slowest = 0usize;
+    var worst = 0u64;
+    var retries = 0u64;
+    var gap = 0u64;
+    for phase in 0usize..1000usize {
+        var s = Simulation.new(seed +% (phase as u64));
+        s.profile = profile;
+        s.reserved = reserved;
+        s.set_mouse(true);
+        s.after(phase as u64);
+        let skew = if staggered { offset(phase, seed, 0) } else { 0u64 };
+        if let Some(obs) = play(inout s, enter, phase % 2usize != 0, skew) {
+            first.add(obs.first_us);
+            full.add(obs.full_us);
+            if obs.full_us >= 20000 { late += 1usize; }
+            if obs.full_us > worst { worst = obs.full_us; slowest = phase; }
+        }
+        retries += s.halves[0].meter.retries + s.halves[1].meter.retries;
+        if s.mouse_max_gap > gap { gap = s.mouse_max_gap; }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    if !enter {
+        out.append(name); out.append(",first_us,");
+        first.summarize(inout out);
+        out.append("\n");
+    }
+    out.append(name); out.append(",full_us,");
+    full.summarize(inout out);
+    try fmt_into(inout out, "\n# {} bad_sequence={} at_least_20ms={} worst_phase_us={} retries={} max_mouse_gap_us={}",
+        name, 1000usize - full.n, late, slowest, retries, gap) else |e| return false;
+    let text = try out.completed() else |e| return false;
+    println(text);
+    return full.n == 1000;
+}
+
+// Hold W and strafe for one minute at each of five start phases.
+// Count completed USB reports after draining the last in-flight frame.
+fn gaming_mouse(seed: u64, profile: Profile, reserved: bool) -> bool can(Alloc, Block, Panic) {
+    var sent = 0u64;
+    var received = 0u64;
+    var reports = 0u64;
+    var worst = 0u64;
+    var retries = 0u64;
+    var ok = true;
+    for phase in 0u64..5u64 {
+        var s = Simulation.new(seed);
+        s.profile = profile;
+        s.reserve(reserved);
+        s.set_mouse(true);
+        s.after(phase * 200u64);
+        gaming(inout s, 120);
+        s.set_mouse(false);
+        s.after(30000);
+        sent += s.mouse_sent;
+        received += s.mouse_delivered;
+        reports += s.mouse_usb.reports;
+        retries += s.halves[0].meter.retries;
+        if s.mouse_usb.max_gap > worst { worst = s.mouse_usb.max_gap; }
+        if s.host.last != Report.empty() || s.host.count != 242 || s.halves[1].meter.wakeups != 0
+            || s.mouse_usb.pending() || s.mouse_usb.position != s.tracker.position { ok = false; }
+    }
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    try fmt_into(inout line, "# gaming_mouse checks_ok={} mouse_tx={} mouse_rx={} usb_mouse_reports={} usb_max_gap_us={} retries={}",
+        ok, sent, received, reports, worst, retries) else |e| return false;
+    usb_rate(inout line, reports, sent);
+    let text = try line.completed() else |e| return false;
+    println(text);
+    return ok;
+}
+
+pub fn benchmark(seed: u64, profile: Profile, reserved: bool) -> bool can(Alloc, Block, Ffi, Panic) {
+    var header = StrBuf.new();
+    defer (move header).dispose();
+    try fmt_into(inout header, "# model seed={}", seed) else |e| return false;
+    if reserved { header.append(" airtime=reserved"); }
+    if !describe(profile, inout header, false) { return false; }
+    let text = try header.completed() else |e| return false;
+    println(text);
+    println("scenario,metric,n,p50,p95,p99,max,jitter_p99_minus_p50");
+    let cold = workload("cold", seed, profile, reserved, Workload.Cold);
+    let warm = workload("warm", seed, profile, reserved, Workload.Warm);
+    let idle = workload("idle_15min", seed, profile, reserved, Workload.Idle);
+    let idle_mouse = workload("idle_15min_mouse", seed, profile, reserved, Workload.IdleMouse);
+    let combo = workload("combo_candidate", seed, profile, reserved, Workload.Combo);
+    let mouse = workload("mouse_1khz", seed, profile, reserved, Workload.Mouse);
+    let left = workload("mouse_left_only", seed, profile, reserved, Workload.LeftOnly);
+    let right = workload("mouse_right_only", seed, profile, reserved, Workload.RightOnly);
+    let noise = workload("interference", seed, profile, reserved, Workload.Noise);
+    let game = gaming_mouse(seed, profile, reserved);
+    let qi = chords("cold_qi_sync", seed, profile, reserved, false, false);
+    let fj = chords("cold_fj_sync", seed, profile, reserved, true, false);
+    let qi_skew = chords("cold_qi_skew", seed, profile, reserved, false, true);
+    let fj_skew = chords("cold_fj_skew", seed, profile, reserved, true, true);
+    return cold && warm && idle && idle_mouse && combo && mouse && left && right && noise && game && qi && fj && qi_skew && fj_skew;
+}

@@ -1,0 +1,369 @@
+import layout.{Binding, binding, pair, COMBO_CODES, COMBO_US, HOLD_US, NONE, TRANS, KEY, MEDIA, MOMENTARY, MO_TOG, WIN_ONCE, MACRO, BOOT, CLEAR};
+import matrix.{position, side_of, ALL_KEYS};
+import timebase.{remaining, earlier, NEVER};
+import snapshot.{MAX_AGE_US};
+import hid.{Report, Output};
+
+pub const TAP_US: u32 = 30000u32;
+const IDLE: usize = 42usize;
+fn empty() -> Binding { return Binding { kind: NONE, code: 0u8, mods: 0u8 }; }
+fn priority_key(pos: usize) -> bool { return pos >= 36 || pos == 24 || pos == 35; }
+
+pub struct Keyboard
+    invariant(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+        && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+{
+    pub usb: Output,
+    pub layers: u8 = 1u8,
+    pub masks: [u32; 2] = [0u32; 2],
+    pub boot_request: u8 = 0u8,
+    pub clear_request: bool = false,
+    held: [Binding; 42],
+    chord: [bool; 4] = [false; 4],
+    waiting: usize = IDLE,
+    wait_at: u32 = 0u32,
+    grace: u32 = 0u32,
+    toggle: usize = IDLE,
+    toggle_at: u32 = 0u32,
+    latched: [u8; 2] = [0u8; 2],
+    tapping: usize = IDLE,
+    tap_at: u32 = 0u32,
+    tap_key: Binding,
+}
+
+impl Keyboard {
+    pub fn new() -> Keyboard
+        ensures(result.waiting == 42usize && result.toggle == 42usize && result.tapping == 42usize
+            && result.grace == 0u32 && result.usb.head == 0usize && result.usb.count == 0usize)
+    {
+        return Keyboard { usb: Output.new(), held: [empty(); 42], tap_key: empty(), ..default };
+    }
+
+    pub fn layer(self) -> usize
+        ensures(result < 5usize)
+    {
+        var i = 4usize;
+        while i != 0 && (self.layers & (1u8 << (i as u32))) == 0
+            invariant(i <= 4usize)
+            decreases(i)
+        { i -= 1usize; }
+        return i;
+    }
+
+    pub fn resolve(self, pos: usize) -> usize
+        requires(pos < 42usize)
+        ensures(result < 5usize)
+    {
+        var i = 4usize;
+        while i != 0
+            invariant(i <= 4usize)
+            decreases(i)
+        {
+            if (self.layers & (1u8 << (i as u32))) != 0 && binding(i, pos).kind != TRANS { break; }
+            i -= 1usize;
+        }
+        return i;
+    }
+
+    fn publish(inout self)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        var report = Report.empty();
+        for pos in 0usize..42usize {
+            let b = self.held[pos];
+            if b.kind == KEY { report.add(b.code, b.mods); }
+            if b.kind == MEDIA { report.consumer(b.code); }
+        }
+        for i in 0usize..4usize {
+            if self.chord[i] { report.add(COMBO_CODES[i], 0); }
+        }
+        if self.tapping != IDLE { report.add(self.tap_key.code, self.tap_key.mods); }
+        self.usb.emit(report);
+    }
+
+    fn end_tap(inout self)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if self.tapping != IDLE {
+            self.tapping = IDLE;
+            self.publish();
+        }
+    }
+
+    fn hold(inout self)
+        ensures(self.waiting <= 42usize && self.toggle == 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if self.toggle != IDLE {
+            let code = self.held[self.toggle].code;
+            if code < 5u8 { self.layers |= 1u8 << (code as u32); }
+            self.toggle = IDLE;
+        }
+    }
+
+    fn activate(inout self, pos: usize, sampled: u32, now: u32)
+        requires(pos < 42usize)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        let b = binding(self.resolve(pos), pos);
+        self.held[pos] = b;
+        if b.kind == MOMENTARY {
+            self.layers |= 1u8 << (b.code as u32);
+        } else if b.kind == MO_TOG {
+            // Both branches end with the layer off if it was already on.
+            if self.layers & (1u8 << (b.code as u32)) == 0 {
+                self.toggle = pos;
+                self.toggle_at = sampled;
+            }
+        } else if b.kind == WIN_ONCE || b.kind == MACRO {
+            self.tapping = pos;
+            self.tap_at = now;
+            self.tap_key = b;
+            // Consume the one-shot on dispatch. An immediately following press
+            // must not inherit Super while the macro's tap timer is running.
+            if b.kind == WIN_ONCE {
+                self.layers = 1u8;
+                self.latched = [0u8; 2];
+            }
+            self.publish();
+        } else if b.kind == BOOT {
+            self.boot_request |= 1u8 << (side_of(pos) as u32);
+        } else if b.kind == CLEAR {
+            self.clear_request = true;
+        } else if b.kind == KEY || b.kind == MEDIA {
+            self.publish();
+        }
+    }
+
+    fn flush(inout self, now: u32)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if self.waiting != IDLE {
+            let pos = self.waiting;
+            self.waiting = IDLE;
+            self.activate(pos, self.wait_at, now);
+        }
+    }
+
+    fn press(inout self, pos: usize, sampled: u32, now: u32)
+        requires(pos < 42usize)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        self.hold();
+        let index = pair(pos);
+        let gap = earlier(sampled -% self.wait_at, self.wait_at -% sampled);
+        if index < 4 && self.waiting != IDLE && pair(self.waiting) == index && gap < COMBO_US {
+            self.waiting = IDLE;
+            self.end_tap();
+            self.chord[index] = true;
+            self.publish();
+            return;
+        }
+        self.flush(now);
+        self.end_tap();
+        if index < 4 {
+            self.waiting = pos;
+            self.wait_at = sampled;
+            self.grace = 0;
+        } else {
+            self.activate(pos, sampled, now);
+        }
+    }
+
+    fn release(inout self, pos: usize, sampled: u32, lost: bool)
+        requires(pos < 42usize)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        let b = self.held[pos];
+        self.held[pos] = empty();
+        let index = pair(pos);
+        if index < 4 && self.chord[index] {
+            self.chord[index] = false;
+            self.publish();
+        }
+        if (b.kind == MOMENTARY || b.kind == MO_TOG) && b.code < 5u8 {
+            let bit = (1u8 << (b.code as u32)) & ~1u8;
+            self.latched[0] &= ~bit;
+            self.latched[1] &= ~bit;
+            if b.kind == MO_TOG && self.toggle == pos && !lost && sampled -% self.toggle_at < HOLD_US {
+                self.layers |= bit;
+                self.latched[side_of(pos)] |= bit;
+            } else { self.layers &= ~bit; }
+            if self.toggle == pos { self.toggle = IDLE; }
+        } else if b.kind == KEY || b.kind == MEDIA {
+            self.publish();
+        }
+    }
+
+    pub fn advance(inout self, now: u32)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        // Show the held layer on time. Until another key interrupts or the
+        // last possible delayed release has arrived, a timestamped early
+        // release can still latch it. Never reinterpret a long hold on wrap.
+        if self.toggle != IDLE && now -% self.toggle_at >= HOLD_US {
+            let code = self.held[self.toggle].code;
+            if code < 5u8 { self.layers |= 1u8 << (code as u32); }
+            if now -% self.toggle_at >= HOLD_US + MAX_AGE_US { self.toggle = IDLE; }
+        }
+        if self.tapping != IDLE && remaining(now, self.tap_at, TAP_US) == 0 { self.end_tap(); }
+        if self.waiting != IDLE && remaining(now, self.wait_at, COMBO_US + self.grace) == 0 { self.flush(now); }
+    }
+
+    pub fn delay(self, now: u32) -> u32 {
+        var delay = NEVER;
+        if self.waiting != IDLE { delay = remaining(now, self.wait_at, COMBO_US + self.grace); }
+        if self.toggle != IDLE {
+            let code = self.held[self.toggle].code;
+            let shown = code < 5u8 && (self.layers & (1u8 << (code as u32))) != 0;
+            let limit = if shown { HOLD_US + MAX_AGE_US } else { HOLD_US };
+            delay = earlier(delay, remaining(now, self.toggle_at, limit));
+        }
+        if self.tapping != IDLE { delay = earlier(delay, remaining(now, self.tap_at, TAP_US)); }
+        return delay;
+    }
+
+    // Only the delivery deadline moves. A delayed second key must still
+    // have settled inside the original combo window. A duplicate notice
+    // cannot extend the deadline a second time.
+    pub fn combo_peer(self) -> Option[usize]
+        ensures(match result { Some(s) => s < 2usize && self.waiting < 42usize, None => self.waiting == 42usize })
+    {
+        return if self.waiting == IDLE { None } else { Some(1usize - side_of(self.waiting)) };
+    }
+
+    pub fn in_transit(inout self, us: u32)
+        requires(us <= MAX_AGE_US)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if self.waiting != IDLE && self.grace < us { self.grace = us; }
+    }
+
+    // Rejoining after lease expiry may bring back a held modifier in
+    // the same snapshot as the partner. Never reorder another letter,
+    // a layer action or a release along with it.
+    pub fn combo_partner(self, side: usize, mask: u32) -> bool {
+        if side > 1 || self.combo_peer() != Some(side) { return false; }
+        let changed = self.masks[side] ^ mask;
+        if changed == 0 || changed & ~mask != 0 { return false; }
+        var partner = false;
+        for i in 0usize..21usize {
+            if changed & (1u32 << (i as u32)) == 0 { continue; }
+            let pos = position(side, i);
+            if pair(pos) == pair(self.waiting) { partner = true; continue; }
+            if !priority_key(pos) || self.toggle != IDLE { return false; }
+            let b = binding(self.resolve(pos), pos);
+            if b.kind != KEY || b.code != 0 || b.mods == 0 { return false; }
+        }
+        return partner;
+    }
+
+    // A modifier-up can overtake the other hand's key-up on the radio.
+    pub fn releases_modifier(self, side: usize, mask: u32) -> bool {
+        if side > 1 { return false; }
+        let released = self.masks[side] & ~mask;
+        if released == 0 { return false; }
+        for i in 0usize..21usize {
+            if (released & (1u32 << (i as u32))) == 0 { continue; }
+            let b = self.held[position(side, i)];
+            if b.kind == KEY && b.code == 0 { return true; }
+        }
+        return false;
+    }
+
+    // Drop usages before modifiers both on normal release and on lease
+    // expiry. Otherwise Ctrl+C could transiently become a bare C.
+    fn release_mask(inout self, side: usize, released: u32, sampled: u32, lost: bool)
+        requires(side < 2usize)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if released == 0 { return; }
+        for pass in 0usize..2usize
+            invariant(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+                && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+        {
+            for i in 0usize..21usize
+                invariant(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+                    && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+            {
+                if (released & (1u32 << (i as u32))) == 0 { continue; }
+                let pos = position(side, i);
+                let b = self.held[pos];
+                let modifier = b.kind == KEY && b.code == 0;
+                if modifier == (pass == 1) { self.release(pos, sampled, lost); }
+            }
+        }
+    }
+
+    // Reconcile a complete, authenticated per-side state. Layer and modifier
+    // positions take precedence when multiple switches settle in one scan.
+    pub fn snapshot(inout self, side: usize, mask: u32, now: u32)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        self.timed_snapshot(side, mask, now, now);
+    }
+
+    pub fn timed_snapshot(inout self, side: usize, mask: u32, sampled: u32, now: u32)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if side > 1 || mask > ALL_KEYS { return; }
+        self.advance(now);
+        let change = self.masks[side] ^ mask;
+        if change == 0 { return; }
+        let together = self.combo_partner(side, mask)
+            && earlier(sampled -% self.wait_at, self.wait_at -% sampled) < COMBO_US;
+        self.masks[side] = mask;
+        let released = change & ~mask;
+        if released != 0 { self.flush(now); }
+        self.release_mask(side, released, sampled, false);
+        let pressed = change & mask;
+        for priority in 0usize..2usize
+            invariant(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+                && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+        {
+            for i in 0usize..21usize
+                invariant(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+                    && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+            {
+                if (pressed & (1u32 << (i as u32))) == 0 { continue; }
+                let pos = position(side, i);
+                let first = priority_key(pos);
+                if first != (priority == 0) { continue; }
+                if together && first {
+                    // Apply the modifier without flushing the pending
+                    // letter. The ordinary combo logic handles its partner.
+                    self.end_tap();
+                    self.activate(pos, sampled, now);
+                } else { self.press(pos, sampled, now); }
+            }
+        }
+    }
+
+    // Loss is not a tap. Do not materialize a queued combo candidate, toggle
+    // a layer or trigger a service action when a transmitter disappears.
+    pub fn disconnect(inout self, side: usize)
+        ensures(self.waiting <= 42usize && self.toggle <= 42usize && self.tapping <= 42usize
+            && self.grace <= 408000u32 && self.usb.head < 32usize && self.usb.count <= 32usize)
+    {
+        if side > 1 { return; }
+        if self.waiting != IDLE && side_of(self.waiting) == side { self.waiting = IDLE; }
+        if self.tapping != IDLE && side_of(self.tapping) == side { self.end_tap(); }
+        let held = self.masks[side];
+        self.release_mask(side, held, 0, true);
+        self.masks[side] = 0;
+        self.boot_request &= ~(1u8 << (side as u32));
+        self.layers &= ~self.latched[side];
+        self.latched[side] = 0;
+    }
+}

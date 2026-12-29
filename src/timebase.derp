@@ -1,0 +1,43 @@
+// Device time is a wrapping count of microseconds. Every armed interval is
+// shorter than half its range. Never compare two absolute counter values.
+pub const NEVER: u32 = 0xffffffffu32;
+
+pub fn remaining(now: u32, start: u32, duration: u32) -> u32
+    ensures(result <= duration && ((now -% start < duration) || result == 0u32))
+{
+    let elapsed = now -% start;
+    if elapsed >= duration { return 0u32; }
+    return duration - elapsed;
+}
+
+pub fn earlier(a: u32, b: u32) -> u32
+    ensures(result <= a && result <= b && (result == a || result == b))
+{
+    return if a < b { a } else { b };
+}
+
+// nRF52 RTC1, prescaler 0. No interrupt is required to count overflows in
+// indefinite sleep. The next input starts fresh intervals from that instant.
+pub struct Rtc invariant(self.fraction < 512u32) {
+    last: u32 = 0u32,
+    fraction: u32 = 0u32,
+    pub us: u32 = 0u32,
+}
+
+impl Rtc {
+    pub fn new() -> Rtc
+        ensures(result.us == 0u32 && result.fraction == 0u32)
+    { return Rtc { ..default }; }
+
+    pub fn read(inout self, ticks: u32) -> u32
+        ensures(result == self.us && self.fraction < 512u32)
+    {
+        let delta = (ticks -% self.last) & 0x00ffffffu32;
+        self.last = ticks;
+        // 1e6 / 32768 = 15625 / 512. Split so even a full RTC lap fits u32.
+        let tail = (delta & 511u32) * 15625u32 + self.fraction;
+        self.us = self.us +% ((delta >> 9u32) * 15625u32 + (tail >> 9u32));
+        self.fraction = tail & 511u32;
+        return self.us;
+    }
+}

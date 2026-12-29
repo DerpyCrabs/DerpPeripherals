@@ -1,0 +1,78 @@
+[artifacts.peripherals]
+entry = "derp.toml"
+flags = ["--release"]
+
+[tests.matrix]
+entry = "src/tests.derp"
+tags = ["unit"]
+
+[tests.layout]
+entry = "src/layout_tests.derp"
+tags = ["unit"]
+
+[tests.keyboard]
+entry = "src/keyboard_tests.derp"
+tags = ["unit"]
+
+[tests.radio]
+entry = "src/radio_tests.derp"
+tags = ["unit"]
+
+[tests.integration]
+entry = "src/integration_tests.derp"
+tags = ["integration"]
+
+[tests.contention]
+entry = "src/contention_tests.derp"
+tags = ["integration", "radio"]
+
+[tests.shortcuts]
+entry = "src/shortcut_tests.derp"
+tags = ["integration", "radio"]
+
+[tests.motion]
+entry = "src/motion_tests.derp"
+tags = ["integration", "radio"]
+
+[tests.properties]
+entry = "src/property_tests.derp"
+tags = ["property"]
+
+[tests.energy]
+entry = "src/energy_tests.derp"
+tags = ["unit"]
+
+[tests.calibration]
+entry = "src/calibration_tests.derp"
+tags = ["unit"]
+
+[tests.timeline]
+entry = "src/timeline_tests.derp"
+tags = ["integration"]
+
+[tests.usb]
+entry = "src/endpoint_tests.derp"
+tags = ["unit"]
+
+[tests.suspend]
+entry = "src/standby_tests.derp"
+tags = ["integration", "usb"]
+
+[tests.diagnostics]
+entry = "diagnostics/tests.derp"
+tags = ["unit"]
+
+[tests.evdev]
+entry = "src/evdev_tests.derp"
+tags = ["unit"]
+
+[tests.cli-integration]
+entry = "tests/cli_integration_tests.derp"
+flags = ["-I", "../DerpL/libs/testing"]
+needs = ["peripherals"]
+tags = ["integration", "cli"]
+sanitize = true
+
+[tests.usb-c]
+command = ["bun", "tests/usb/run.ts"]
+tags = ["integration", "usb"]

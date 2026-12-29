@@ -1,0 +1,85 @@
+import endpoint.{Endpoint};
+import hid.{Output, Report, CONSUMER};
+import std.core.crypto.{hex_decode_into};
+import usb_boot.{authorized, challenge, reply_frame};
+
+@test
+fn host_uf2_request_matches_an_independent_hmac_vector() can(Panic) {
+    // Test-only key and nonce. Expected bytes computed with Node crypto.
+    let key = [42u8; 32];
+    let message = challenge([7u8; 12]);
+    var frame = [5u8; 33];
+    for i in 0usize..32usize { frame[i + 1usize] = message[i]; }
+    var expected = [0u8; 33];
+    assert(hex_decode_into("0520a2cf44f956dc0142ee0b81bf34936c498babb63fe11233990f122424d9a59b",
+        expected.as_mut_slice()) == Ok(33usize));
+    let reply = reply_frame(key, frame, 33) ?? panic("missing UF2 response");
+    assert(reply == expected);
+    var tag = [0u8; 32];
+    for i in 0usize..32usize { tag[i] = reply[i + 1usize]; }
+    assert(authorized(key, message, tag));
+    assert(!authorized([43u8; 32], message, tag));
+    assert(!authorized(key, challenge([8u8; 12]), tag));
+    assert(reply_frame(key, frame, 32) == None);
+    assert(reply_frame([0u8; 32], frame, 33) == None);
+    frame[0] = 4;
+    assert(reply_frame(key, frame, 33) == None);
+    frame[0] = 5;
+    frame[1] = 0;
+    assert(reply_frame(key, frame, 33) == None);
+    frame[1] = message[0];
+    for i in 21usize..33usize { frame[i] = 0; }
+    assert(reply_frame(key, frame, 33) == None);
+}
+
+@test
+fn keyboard_and_consumer_wait_for_endpoint_acceptance() can(Panic) {
+    var queue = Output.new();
+    var endpoint = Endpoint.new();
+    var keys = Report.empty();
+    keys.add(80, 8);
+    keys.consumer(CONSUMER[4]);
+    queue.emit(keys);
+    let first = endpoint.next(inout queue) ?? panic("missing keyboard");
+    assert(first.id == 1 && first.len == 15 && first.bytes[0] == 8 && first.bytes[11] == 1);
+    assert(queue.count == 1 && endpoint.next(inout queue) == Some(first));
+    endpoint.accepted(inout queue, first);
+    assert(queue.count == 1 && endpoint.sent.media == 0);
+    let second = endpoint.next(inout queue) ?? panic("missing media");
+    assert(second.id == 2 && second.len == 1 && second.bytes[0] == 16);
+    endpoint.accepted(inout queue, second);
+    assert(queue.count == 0 && endpoint.sent == keys);
+    endpoint.reconnect(inout queue, false);
+    let ids = [1u32, 2u32, 1u32, 2u32];
+    for i in 0usize..4usize {
+        let item = endpoint.next(inout queue) ?? panic("resync");
+        assert(item.id == ids[i]);
+        if i < 2 { assert(item.state == Report.empty()); }
+        endpoint.accepted(inout queue, item);
+    }
+    assert(endpoint.sent == keys && queue.count == 0);
+}
+
+@test
+fn boot_protocol_handles_rollover_and_drops_media_only_changes() can(Panic) {
+    var queue = Output.new();
+    var endpoint = Endpoint.new();
+    var keys = Report.empty();
+    for i in 4usize..11usize { keys.add(i as u8, 2); }
+    queue.emit(keys);
+    endpoint.reconnect(inout queue, true);
+    let empty = endpoint.next(inout queue) ?? panic("empty");
+    endpoint.accepted(inout queue, empty);
+    let over = endpoint.next(inout queue) ?? panic("rollover");
+    assert(over.id == 0 && over.len == 8 && over.bytes[0] == 2 && over.bytes[1] == 0);
+    for i in 2usize..8usize { assert(over.bytes[i] == 1); }
+    endpoint.accepted(inout queue, over);
+    keys.consumer(CONSUMER[0]);
+    queue.emit(keys);
+    assert(endpoint.next(inout queue) == None && queue.count == 0);
+    queue.emit(Report.empty());
+    let release = endpoint.next(inout queue) ?? panic("release");
+    endpoint.accepted(inout queue, release);
+    let zero = endpoint.next(inout queue) ?? panic("mod up");
+    assert(zero.bytes == [0u8; 15]);
+}

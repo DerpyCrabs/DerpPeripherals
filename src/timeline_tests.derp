@@ -1,0 +1,116 @@
+import std.alloc.str.{StrBuf};
+import energy.{Profile};
+import hid.{Report};
+import simulation.{Simulation};
+import scenario.{recover};
+import timeline.{begin_input, finish_input, input, inspect_input, play_input, is_input};
+
+@test
+fn exact_clock_and_profile_survive_a_window_recording() can(Alloc, Panic) {
+    let seed = 0xff00112233445566u64;
+    let profile = Profile { board_na: 28250, scan_us: 62, ..default };
+    var s = Simulation.new(seed);
+    s.profile = profile;
+    var log = StrBuf.new();
+    defer (move log).dispose();
+    assert(begin_input(inout log, seed, profile));
+    // Keep an identical timestamp for both the mouse and the first switch.
+    s.after(923);
+    assert(input(inout s, inout log, "mouse", 1) == Ok(()));
+    assert(input(inout s, inout log, "down", 38) == Ok(()));
+    s.after(745);
+    s.after(39172);
+    assert(input(inout s, inout log, "down", 8) == Ok(()));
+    s.after(62039);
+    assert(s.host.last.down(37));
+    assert(input(inout s, inout log, "ack_loss", 347) == Ok(()));
+    s.after(3517);
+    assert(finish_input(inout log, s.clock.now));
+    assert(is_input(log.as_slice()));
+    let meta = inspect_input(log.as_slice()) ?? panic("missing window header");
+    assert(meta.seed == seed && meta.profile == profile);
+    var copy = Simulation.new(meta.seed);
+    copy.profile = meta.profile;
+    assert(play_input(inout copy, log.as_slice()[meta.start..]));
+    assert(copy.clock.now == s.clock.now && copy.clock.events == s.clock.events);
+    assert(copy.hub.keys.masks == s.hub.keys.masks && copy.hub.keys.layers == s.hub.keys.layers);
+    assert(copy.air.frames == s.air.frames && copy.air.faults.ack_loss == 347);
+    assert(copy.host.count == s.host.count && copy.host.history == s.host.history);
+    assert(copy.mouse_delivered == s.mouse_delivered && copy.movement == s.movement);
+    for side in 0usize..2usize { assert(copy.halves[side].meter == s.halves[side].meter); }
+    assert(recover(inout copy));
+}
+
+@test
+fn user_timeline_recovers_lost_release_and_rebooted_devices() can(Alloc, Panic) {
+    let doc: Slice[u8] = "DP-INPUT1 7\n---\n0 down 41\n15000 blackout 1\n15001 up 41\n220000 end 0\n";
+    let meta = inspect_input(doc) ?? panic("bad default profile");
+    assert(meta.seed == 7 && meta.profile == Profile { ..default });
+    var s = Simulation.new(meta.seed);
+    assert(play_input(inout s, doc[meta.start..]));
+    assert(s.host.last == Report.empty() && s.host.count != 0 && s.hub.expired == 1);
+    assert(play_input(inout s, "221000 power_off 1\n221100 power_off 2\n221101 down 8\n222000 power_on 2\n222500 blackout 0\n223000 power_on 1\n265000 end 0\n"));
+    assert(s.host.last.down(12));
+    assert(play_input(inout s, "270000 reset 0\n270000 usb 0\n270000 release 0\n271000 busy 5\n272000 usb 1\n275000 end 0\n"));
+    assert(recover(inout s));
+}
+
+@test
+fn radio_controls_have_no_quantization_and_disabled_recording_is_empty() can(Alloc, Panic) {
+    var s = Simulation.new(1);
+    var log = StrBuf.new();
+    defer (move log).dispose();
+    assert(input(inout s, inout log, "down", 0) == Ok(()) && log.len() == 0);
+    assert(play_input(inout s, "0 loss 1234\n0 latency 29\n0 jitter 37\n0 duplicate 77\n0 reorder 731\n0 corrupt 188\n0 burst 54\n0 end 0\n"));
+    let cfg = s.air.faults;
+    assert(cfg.loss == 1234 && cfg.latency == 29 && cfg.jitter == 37);
+    assert(cfg.duplicate == 77 && cfg.reorder == 731 && cfg.corrupt == 188 && cfg.burst == 54);
+    assert(recover(inout s));
+}
+
+@test
+fn malformed_inputs_do_not_play_as_legacy_random_bytes() can(Alloc, Panic) {
+    for h in ["DP-INPUT3 33\n---\n", "DP-INPUT1 -1\n---\n", "DP-INPUT1 4\n", "DP-INPUT1 0\nscan_us=60\n---\n"] {
+        assert(is_input(h) && inspect_input(h) == None);
+    }
+    for line in ["", "1 up 0\n", "50 release 0\n49 end 0\n", "0 down 42\n0 end 0\n",
+        "0 reset 3\n0 end 0\n", "0 busy 8\n0 end 0\n", "0 corrupt 10001\n0 end 0\n", "0 vbus 4\n0 end 0\n",
+        "0 loss 4294967296\n0 end 0\n", "0 latency 250001\n0 end 0\n", "0 end 0\n0 end 0\n",
+        "0 end 0", "0 nonsense 1\n0 end 0\n", "0 end 1\n", "86400000001 end 0\n"] {
+        var s = Simulation.new(0);
+        assert(!play_input(inout s, line));
+    }
+}
+
+@test
+fn bootloader_requires_power_on_the_selected_half_at_ack_time() can(Panic) {
+    for side in 0usize..2usize {
+        var s = Simulation.new(42);
+        // Hold both inner thumbs to reach layer 3. A cable on the opposite
+        // hand (and the dongle's normal USB link) must not enable BOOT.
+        let key = if side == 0 { 36usize } else { 41usize };
+        assert(play_input(inout s, if side == 0 { "0 vbus 2\n0 end 0\n" } else { "0 vbus 1\n0 end 0\n" }));
+        assert(play_input(inout s, "0 down 38\n15000 down 39\n30000 end 0\n"));
+        assert(s.hub.keys.layer() == 3);
+        s.key(key, true);
+        s.after(30000);
+        assert(!s.halves[side].bootloader && s.halves[side].meter.powered);
+        assert(play_input(inout s, "60000 vbus 3\n160000 end 0\n"));
+        assert(!s.halves[side].bootloader && s.halves[side].meter.powered);
+        s.key(key, false);
+        s.after(20000);
+        let before = s.hub.duplicates;
+        s.air.faults.ack_loss = 10000;
+        s.key(key, true);
+        s.after(7000);
+        assert(!s.halves[side].bootloader);
+        s.air.faults.ack_loss = 0;
+        s.after(42000);
+        assert(s.hub.duplicates > before);
+        assert(s.halves[side].bootloader && !s.halves[side].meter.powered);
+        assert(!s.halves[1usize - side].bootloader && s.halves[1usize - side].meter.powered);
+        assert(s.host.last.mods == 0 && s.host.connected);
+        assert(recover(inout s));
+        assert(s.vbus == 3 && !s.halves[side].bootloader);
+    }
+}

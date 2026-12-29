@@ -1,0 +1,228 @@
+import nrf.{
+    RADIO_TASKS_TXEN, RADIO_TASKS_RXEN, RADIO_TASKS_DISABLE, RADIO_TASKS_RSSISTART, RADIO_TASKS_RSSISTOP,
+    RADIO_POWER, RADIO_INTENCLR,
+    RADIO_EVENTS_END, RADIO_EVENTS_DISABLED, RADIO_EVENTS_RSSIEND, RADIO_SHORTS, RADIO_INTENSET,
+    RADIO_CRCSTATUS, RADIO_PACKETPTR, RADIO_FREQUENCY, RADIO_TXPOWER, RADIO_MODE, RADIO_PCNF0,
+    RADIO_PCNF1, RADIO_BASE0, RADIO_BASE1, RADIO_PREFIX0, RADIO_TXADDRESS, RADIO_RXADDRESSES,
+    RADIO_CRCCNF, RADIO_CRCPOLY, RADIO_CRCINIT, RADIO_RSSISAMPLE, RADIO_STATE, RADIO_MODECNF0,
+};
+import std.kernel.arch.{dmb_sy, irq_save, irq_restore};
+import platform.{read, write, clear, enable_radio};
+import paired.{UPLINK, DOWNLINK};
+import transmitter.{CHANNELS, TX_DBM};
+import radio_frame.{Packet, NOTICE};
+import timebase.{remaining, NEVER};
+
+// Exactly one active EasyDMA transaction. No CPU access while the peripheral
+// owns the buffer. No automatic re-enable shortcut after DISABLED.
+const DMA_LEN: usize = 36usize;
+const PAYLOAD_OFFSET: usize = 2usize;
+const PAYLOAD_LEN: usize = 32usize;
+static_assert(PAYLOAD_OFFSET + PAYLOAD_LEN <= DMA_LEN);
+
+@align(4)
+@trusted_sync
+struct Dma { data: UnsafeCell[[u8; 36]] }
+static buffer: Dma = Dma { data: UnsafeCell::[[u8; 36]].new([0u8; 36]) };
+const TX_WATCHDOG: u32 = 1000u32;
+
+pub enum RadioMode {
+    Idle,
+    Tx,
+    Rx,
+}
+
+fn dma_payload_offset(i: usize) -> usize
+    requires(i < PAYLOAD_LEN)
+    ensures(result == i + PAYLOAD_OFFSET && result < DMA_LEN)
+{
+    return i + PAYLOAD_OFFSET;
+}
+
+pub struct Radio invariant(self.duration > 0u32) {
+    mode: RadioMode = RadioMode.Idle,
+    started: u32 = 0u32,
+    duration: u32 = NEVER,
+    pub errors: u32 = 0u32,
+    pub timeouts: u32 = 0u32,
+    pub transmitted: u32 = 0u32,
+}
+
+impl Radio {
+    pub fn init(peer: usize) -> Radio can(Mmio, RawPtr)
+        requires(peer <= 2usize)
+        ensures(result.mode == RadioMode.Idle && result.duration == NEVER)
+    {
+        // SoftDevice is disabled. Start without shortcuts, DMA ownership
+        // or pending interrupt sources inherited from DFU.
+        write(RADIO_POWER, 0);
+        let _ = read(RADIO_POWER);
+        write(RADIO_POWER, 1);
+        write(RADIO_INTENCLR, 0xffffffffu32);
+        // ESB dynamic payload, two-byte preamble, six length bits, three S1
+        // bits, four-byte base, big-endian air order, no whitening, CRC16.
+        write(RADIO_MODE, 1);
+        write(RADIO_TXPOWER, TX_DBM as u32);
+        write(RADIO_MODECNF0, 0x201); // DTX center, fast ramp
+        write(RADIO_PCNF0, 0x01030006);
+        write(RADIO_PCNF1, 0x01040020);
+        write(RADIO_CRCCNF, 2);
+        write(RADIO_CRCPOLY, 0x11021);
+        write(RADIO_CRCINIT, 0xffff);
+        // Pipe 0 is the uplink, pipes 1 and 2 carry directed replies.
+        write(RADIO_BASE0, UPLINK);
+        write(RADIO_BASE1, DOWNLINK);
+        write(RADIO_PREFIX0, 0x00b732e9);
+        write(RADIO_RXADDRESSES, if peer == 2 { 1u32 } else { 2u32 << (peer as u32) });
+        write(RADIO_PACKETPTR, (buffer.data.get() as usize) as u32);
+        write(RADIO_SHORTS, 0x103); // READY_START | END_DISABLE | DISABLED_RSSISTOP
+        clear(RADIO_EVENTS_DISABLED);
+        write(RADIO_INTENSET, 16);
+        enable_radio();
+        return Radio { ..default };
+    }
+
+    pub fn idle(self) -> bool
+        ensures(result == (self.mode == RadioMode.Idle))
+    {
+        return match self.mode {
+            RadioMode.Idle => true,
+            RadioMode.Tx => false,
+            RadioMode.Rx => false,
+        };
+    }
+
+    pub fn listening(self) -> bool
+        ensures(result == (self.mode == RadioMode.Rx))
+    {
+        return match self.mode {
+            RadioMode.Rx => true,
+            RadioMode.Idle => false,
+            RadioMode.Tx => false,
+        };
+    }
+
+    pub fn sample_delay(self, now: u32) -> u32
+        ensures(result <= 100u32)
+    {
+        // RSSISTART needs RX after READY -> START, never RXRU.
+        return remaining(now, self.started, 100u32);
+    }
+
+    pub fn sending(self) -> bool
+        ensures(result == (self.mode == RadioMode.Tx))
+    {
+        return match self.mode {
+            RadioMode.Tx => true,
+            RadioMode.Idle => false,
+            RadioMode.Rx => false,
+        };
+    }
+
+    pub fn completed(self) -> bool can(Mmio, RawPtr) {
+        // A delayed notification must never hand a live DMA buffer to the CPU.
+        return !self.idle() && read(RADIO_STATE) == 0;
+    }
+
+    pub fn sent(self) -> bool can(Mmio, RawPtr) {
+        return self.sending() && read(RADIO_EVENTS_END) != 0;
+    }
+
+    pub fn delay(self, now: u32) -> u32
+        ensures(result <= self.duration)
+    {
+        if self.duration == NEVER { return NEVER; }
+        return remaining(now, self.started, self.duration);
+    }
+
+    pub fn send(inout self, p: Packet, channel: usize, pipe: u32, now: u32) can(Mmio, RawPtr, Asm)
+        ensures(self.mode != RadioMode.Idle || channel >= 3usize || pipe > 2u32)
+    {
+        if !self.idle() || channel >= 3 || pipe > 2 { return; }
+        let bytes = buffer.data.get() as *mut u8;
+        volatile_write(bytes, PAYLOAD_LEN as u8);
+        // Two PID bits and the application-managed ACK policy.
+        let no_ack = if p.kind() == NOTICE { 1u8 } else { 0u8 };
+        volatile_write(ptr_add(bytes, 1usize), (((p.sequence() & 3u32) << 1u32) as u8) | no_ack);
+        for i in 0usize..PAYLOAD_LEN {
+            volatile_write(ptr_add(bytes, dma_payload_offset(i)), p.bytes[i]);
+        }
+        write(RADIO_FREQUENCY, CHANNELS[channel] as u32);
+        write(RADIO_TXADDRESS, pipe);
+        clear(RADIO_EVENTS_DISABLED);
+        clear(RADIO_EVENTS_END);
+        self.mode = RadioMode.Tx;
+        self.started = now;
+        self.duration = TX_WATCHDOG;
+        self.transmitted = self.transmitted +% 1u32;
+        dmb_sy();
+        write(RADIO_TASKS_TXEN, 1);
+    }
+
+    pub fn listen(inout self, channel: usize, now: u32, duration: u32) can(Mmio, RawPtr, Asm)
+        ensures(self.mode != RadioMode.Idle || channel >= 3usize || duration == 0u32)
+    {
+        if !self.idle() || channel >= 3 || duration == 0 { return; }
+        self.mode = RadioMode.Rx;
+        self.started = now;
+        self.duration = duration;
+        write(RADIO_FREQUENCY, CHANNELS[channel] as u32);
+        clear(RADIO_EVENTS_DISABLED);
+        clear(RADIO_EVENTS_END);
+        dmb_sy();
+        write(RADIO_TASKS_RXEN, 1);
+    }
+
+    pub fn stop(inout self, now: u32) can(Mmio, RawPtr, Asm, IrqUnsafe) {
+        if self.idle() { return; }
+        let saved = irq_save();
+        // Keep the direction until completion. END can win the race with
+        // the timeout even after the main loop took its pending IRQ snapshot.
+        let state = read(RADIO_STATE);
+        if state != 0 && state != 4 && state != 12 && read(RADIO_EVENTS_END) == 0 {
+            self.timeouts = self.timeouts +% 1u32;
+            write(RADIO_TASKS_DISABLE, 1);
+        }
+        self.started = now;
+        self.duration = TX_WATCHDOG;
+        irq_restore(saved);
+    }
+
+    // Only the DISABLED interrupt transfers DMA ownership back to the CPU.
+    pub fn finished(inout self) -> Option[Packet] can(Mmio, RawPtr, Asm)
+        ensures(match result { Some(_) => self.mode == RadioMode.Idle && self.duration == NEVER, None => true })
+    {
+        if !self.completed() { return None; }
+        let was_rx = match self.mode {
+            RadioMode.Rx => true,
+            RadioMode.Idle => false,
+            RadioMode.Tx => false,
+        };
+        self.mode = RadioMode.Idle;
+        self.duration = NEVER;
+        dmb_sy();
+        if !was_rx || read(RADIO_EVENTS_END) == 0 { return None; }
+        let bytes = buffer.data.get() as *u8;
+        if read(RADIO_CRCSTATUS) & 1u32 == 0 || volatile_read(bytes) != PAYLOAD_LEN as u8 {
+            self.errors = self.errors +% 1u32;
+            return None;
+        }
+        var packet = Packet.empty();
+        for i in 0usize..PAYLOAD_LEN {
+            packet.bytes[i] = volatile_read(ptr_add(bytes, dma_payload_offset(i)));
+        }
+        return Some(packet);
+    }
+}
+
+pub fn sample_rssi() -> bool can(Mmio, RawPtr) {
+    if read(RADIO_STATE) != 3 { return false; }
+    clear(RADIO_EVENTS_RSSIEND);
+    write(RADIO_TASKS_RSSISTART, 1);
+    return true;
+}
+
+pub fn busy() -> bool can(Mmio, RawPtr) {
+    write(RADIO_TASKS_RSSISTOP, 1);
+    return read(RADIO_EVENTS_RSSIEND) != 0 && read(RADIO_RSSISAMPLE) < 55;
+}

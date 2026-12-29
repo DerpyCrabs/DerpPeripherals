@@ -1,0 +1,266 @@
+import simulation.{Simulation};
+import matrix.{PRESS_US};
+import hid.{Report};
+import chord_workload.{play, offset, roll, boundary};
+import shortcut_workload.{prime, shortcut};
+import layout.{COMBO_US, binding};
+
+fn chord_series(phase: usize, staggered: bool, enter: bool, mouse: bool, reserved: bool) -> usize can(Panic) {
+    // Every microsecond of a mouse period. Vary the entropy stream as well
+    // as the phase, including collisions after both sessions have warmed.
+    let seed = if staggered { 7204u64 } else { 1u64 };
+    var s = Simulation.new(seed + (phase as u64));
+    s.reserve(reserved);
+    s.set_mouse(mouse);
+    s.after(phase as u64);
+    var late_first = 0usize;
+    for j in 0usize..4usize {
+        let skew = if staggered { offset(phase, seed, j) } else { 0u64 };
+        let observed = play(inout s, enter, (phase + j) % 2usize != 0, skew) ?? panic("wrong chord sequence");
+        if !staggered || reserved { assert(observed.full_us < 20000); }
+        if !enter && !mouse { assert(observed.first_us < 20000); }
+        // Count from physical contact. Under unscheduled interference a
+        // confirmed contender can use the entire 20 ms ordering window
+        // after debounce. Bound the tail including skew and USB polls.
+        if !enter && observed.first_us >= 20000 { late_first += 1usize; }
+        assert(observed.full_us < 30000);
+    }
+    s.set_mouse(false);
+    s.after(300000);
+    // Two staggered taps can collide for several attempts. They should
+    // not cause a retune on an otherwise clean or scheduled channel.
+    if !mouse || reserved { assert(s.hub.channel == 0); }
+    if mouse { assert(s.mouse_sent == 201 && s.mouse_delivered != 0); }
+    else { assert(s.mouse_sent == 0); }
+    assert(s.tracker.skipped == 0 && s.tracker.position == s.movement);
+    assert(s.mouse_delivered + s.tracker.recovered == s.mouse_sent);
+    assert(s.halves[0].sleeping() && s.halves[1].sleeping());
+    assert(s.halves[0].tx.dropped == 0 && s.halves[1].tx.dropped == 0);
+    assert(s.hub.expired == 0 && s.hub.keys.masks == [0u32; 2]);
+    return late_first;
+}
+
+@test
+fn simultaneous_q_i_and_f_j_under_1khz_load() can(Panic) {
+    for phase in 0usize..1000usize {
+        assert(chord_series(phase, false, false, true, false) == 0);
+        assert(chord_series(phase, false, true, true, false) == 0);
+    }
+}
+
+@test
+fn staggered_q_i_and_f_j_under_1khz_load() can(Panic) {
+    var late = 0usize;
+    for phase in 0usize..1000usize {
+        late += chord_series(phase, true, false, true, false);
+        let _ = chord_series(phase, true, true, true, false);
+    }
+    // At least 98% of first Q/I reports under 20 ms in this overload
+    // scenario. No wrong or missing reports are allowed in any scenario.
+    assert(late <= 80);
+}
+
+@test
+fn staggered_first_letters_without_interference_and_with_reserved_slots() can(Panic) {
+    for phase in 0usize..1000usize {
+        assert(chord_series(phase, true, false, false, false) == 0);
+        assert(chord_series(phase, true, false, true, true) == 0);
+        let _ = chord_series(phase, true, true, true, true);
+    }
+}
+
+@test
+fn shift_q_does_not_change_channel_during_a_contended_cold_join() can(Panic) {
+    var s = Simulation.new(461241);
+    prime(inout s, 2);
+    s.set_mouse(true);
+    s.after(236);
+    assert(shortcut(inout s, 40, 1500));
+    assert(s.hub.channel == 0 && s.hub.links[0].duplicates >= 5);
+}
+
+@test
+fn cold_handshake_does_not_hide_the_first_stable_sample() can(Panic) {
+    for side in 0usize..2usize {
+        let pos = if side == 0 { 1usize } else { 8usize };
+        for duration in [100u64, 1200u64, 3100u64, 4800u64, 4999u64, 5061u64, 5200u64, 5450u64, 6100u64] {
+            var s = Simulation.new(55);
+            s.key(pos, true);
+            s.after(duration);
+            s.key(pos, false);
+            s.after(60000);
+            if duration < PRESS_US as u64 {
+                assert(s.host.count == 0 && s.hub.accepted == 0);
+                // At most the two copies of the initial HELLO.
+                assert(s.halves[side].meter.attempts <= 2 && s.hub.accepted == 0);
+                assert(s.halves[side].tx.retries == 0);
+            } else {
+                assert(s.host.count == 2 && s.host.last == Report.empty());
+                let first = s.host.at(0) ?? panic("missing short tap");
+                assert(first.value.down(if side == 0 { 20u8 } else { 12u8 }));
+            }
+            assert(s.halves[side].sleeping() && !s.halves[side].meter.warm());
+            let before = s.clock.events;
+            s.after(86400000000);
+            // An unanswered offer may still expire on the receiver.
+            assert(s.clock.events <= before + 1u64 && s.host.last == Report.empty());
+        }
+    }
+}
+
+@test
+fn first_release_must_not_overtake_the_opposite_hand() can(Panic) {
+    // Independent traces where a 10 ms tap on each side arrived as two
+    // disjoint presses, or as F then J instead of the Enter combo.
+    let seeds = [13070u64, 375u64, 13554801855486085198u64, 11883490467499377167u64];
+    let phases = [725u64, 375u64, 869u64, 934u64];
+    let offsets = [1786u64, 1862u64, 346u64, 1297u64];
+    for i in 0usize..4usize {
+        for enter in [false, true] {
+            var s = Simulation.new(seeds[i]);
+            s.set_mouse(true);
+            s.after(phases[i]);
+            let obs = play(inout s, enter, i < 2, offsets[i]) ?? panic("first pair split");
+            assert(obs.first_us <= obs.full_us && s.hub.accepted == 4);
+        }
+    }
+}
+
+@test
+fn cold_combo_survives_repeated_discovery_collisions() can(Panic) {
+    var s = Simulation.new(4060979322419362659);
+    s.profile.seal_us = 128;
+    s.profile.verify_us = 109;
+    s.profile.derive_us = 1086;
+    s.profile.hello_us = 422;
+    s.profile.scan_us = 45;
+    s.set_mouse(true);
+    s.after(249);
+    let result = play(inout s, true, true, 826) ?? panic("lost Enter");
+    assert(result.first_us == result.full_us && s.host.last == Report.empty());
+}
+
+@test
+fn rekey_after_a_lost_release_ack_unblocks_a_separate_tap() can(Panic) {
+    var s = Simulation.new(346361);
+    // Force lost ACKs rather than relying on a particular phase of the
+    // motion stream to collide with the release eight times in a row.
+    s.key(16, true);
+    s.after(10000);
+    s.key(16, false);
+    s.air.faults.ack_loss = 10000;
+    s.after(8000);
+    s.key(19, true);
+    s.after(10000);
+    s.key(19, false);
+    s.after(4000);
+    assert(!s.halves[0].tx.linked && s.halves[0].tx.retries >= 8);
+    s.air.faults.ack_loss = 0;
+    s.after(80000);
+    assert(s.hub.accepted == 5 && s.host.count == 4);
+    assert((s.host.at(0) ?? panic("missing F")).value.down(9));
+    assert((s.host.at(1) ?? panic("missing release")).value == Report.empty());
+    assert((s.host.at(2) ?? panic("missing J")).value.down(13));
+    assert(s.host.last == Report.empty());
+}
+
+@test
+fn measured_combo_gaps_cover_both_hands_and_every_pair() can(Panic) {
+    let limit = COMBO_US as u64;
+    for pos in 13usize..17usize {
+        for a in [pos, 35usize - pos] {
+            for gap in [limit - 2000u64, limit - 1u64, limit, limit + 1u64, limit + 10000u64] {
+                for warm in 0usize..4usize {
+                    for phase in [139u64, 603u64] {
+                        var s = Simulation.new(134523u64 + phase);
+                        prime(inout s, warm);
+                        s.set_mouse(true);
+                        s.after(phase);
+                        assert(boundary(inout s, a, 35usize - a, gap));
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn real_overlap_and_separate_taps_for_every_pair() can(Panic) {
+    for pos in 13usize..17usize {
+        for reverse in [true, false] {
+            let a = if reverse { 35usize - pos } else { pos };
+            for gap in [4000u64, 8000u64, 9500u64, 14000u64, 16000u64, 20000u64] {
+                for phase in [0u64, 220u64, 686u64, 689u64, 866u64, 999u64] {
+                    var s = Simulation.new(346098u64 + phase);
+                    s.set_mouse(true);
+                    s.after(phase);
+                    assert(roll(inout s, a, 35usize - a, gap));
+                }
+            }
+        }
+    }
+}
+
+// The gap here starts at physical release, not at the first key-down.
+// Check each USB report so a transient Enter or Backspace cannot hide
+// behind the correct final empty state.
+fn separate_taps(inout s: Simulation, a: usize, hold: u64, gap: u64) can(Panic) {
+    let b = 35usize - a;
+    let n = s.host.count;
+    let idle = s.host.last;
+    var first = idle;
+    first.add(binding(0, a).code, 0);
+    var second = idle;
+    second.add(binding(0, b).code, 0);
+    s.key(a, true);
+    s.after(hold);
+    s.key(a, false);
+    s.after(gap);
+    s.key(b, true);
+    s.after(32000);
+    s.key(b, false);
+    s.after(90000);
+    assert(s.host.count == n + 4u64);
+    let press = s.host.at(n) ?? panic("missing first press");
+    let transition = s.host.at(n + 1u64) ?? panic("missing transition");
+    let next = s.host.at(n + 2u64) ?? panic("missing second press");
+    assert(press.value == first && next.value == second && s.host.last == idle);
+    // Outside the combo window, the first key may already be visible
+    // on USB when the second arrives ahead of the first release.
+    var both = first;
+    both.add(binding(0, b).code, 0);
+    assert(transition.value == idle || (hold + gap >= COMBO_US as u64 && transition.value == both));
+}
+
+@test
+fn adjacent_typing_never_inserts_a_combo() can(Panic) {
+    for pos in 13usize..17usize {
+        for a in [pos, 35usize - pos] {
+            for warm in 0usize..4usize {
+                for hold in [35000u64, 44000u64, 47500u64] {
+                    for gap in [1000u64, 2000u64, 4000u64, 6000u64] {
+                        var s = Simulation.new(7);
+                        prime(inout s, warm);
+                        separate_taps(inout s, a, hold, gap);
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn adjacent_typing_across_wrap_and_with_shift_held() can(Panic) {
+    for a in [15usize, 20usize, 16usize, 19usize] {
+        var s = Simulation.new(7);
+        s.after(4294930000);
+        separate_taps(inout s, a, 35000, 2000);
+        s.key(40, true);
+        s.after(26000);
+        assert(s.host.last.mods == 2);
+        separate_taps(inout s, a, 35000, 2000);
+        s.key(40, false);
+        s.after(40000);
+        assert(s.host.last == Report.empty());
+    }
+}

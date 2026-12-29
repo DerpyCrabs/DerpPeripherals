@@ -1,0 +1,40 @@
+// Vendor Feature 5 is separate from the keyboard output and diagnostic
+// reports. The same 32-byte payload carries a challenge on GET and an
+// HMAC-SHA256 response on SET. Neither direction contains a provisioning key.
+import std.core.crypto.{ct_eq, hmac_sha256};
+
+pub const FEATURE_ID: u8 = 5u8;
+const DOMAIN: Slice[u8] = "DerpPeripherals/UF2!";
+
+pub fn challenge(nonce: [u8; 12]) -> [u8; 32] {
+    var message = [0u8; 32];
+    for i in 0usize..20usize { message[i] = DOMAIN[i]; }
+    for i in 0usize..12usize { message[20usize + i] = nonce[i]; }
+    return message;
+}
+
+pub fn response(key: [u8; 32], message: [u8; 32]) -> Option[[u8; 32]] {
+    if key == [0u8; 32] { return None; }
+    var nonce = [0u8; 12];
+    for i in 0usize..12usize { nonce[i] = message[20usize + i]; }
+    if nonce == [0u8; 12] || message != challenge(nonce) { return None; }
+    return Some(hmac_sha256(key[..], message[..]).bytes);
+}
+
+// Linux hidraw includes the ID in both directions. Reject partial reads
+// and other kinds of feature reports before signing anything.
+pub fn reply_frame(key: [u8; 32], frame: [u8; 33], size: usize) -> Option[[u8; 33]] {
+    if size != frame.len() || frame[0] != FEATURE_ID { return None; }
+    var message = [0u8; 32];
+    for i in 0usize..32usize { message[i] = frame[i + 1usize]; }
+    let tag = try response(key, message);
+    var reply = [0u8; 33];
+    reply[0] = FEATURE_ID;
+    for i in 0usize..32usize { reply[i + 1usize] = tag[i]; }
+    return Some(reply);
+}
+
+pub fn authorized(key: [u8; 32], message: [u8; 32], tag: [u8; 32]) -> bool {
+    let expected = response(key, message) ?? return false;
+    return ct_eq(expected[..], tag[..]);
+}

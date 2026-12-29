@@ -1,0 +1,52 @@
+// XIAO onboard SPI NOR, independent of the internal MCU flash. The
+// bootloader uses internal flash. Never take over an enabled QSPI controller.
+import platform.{read, write};
+import nrf.{P0_PIN_CNF, P0_OUTSET, P0_OUTCLR, P0_IN, QSPI_ENABLE};
+import paired.{ROLE};
+
+const SCK: u32 = 1u32 << 21u32;
+const MOSI: u32 = 1u32 << 20u32;
+const MISO: u32 = 1u32 << 24u32;
+const CS: u32 = 1u32 << 25u32;
+const P25Q16H: u32 = 0x856015u32;
+const GD25Q16: u32 = 0xc84015u32;
+
+// Mode 0, MSB first. Only 32 or 40 clocks once after reset. Bound
+// the clock to <= 2 MHz at 64 MHz even if GPIO writes are posted.
+fn transfer(op: u8, clocks: u32) -> u32 can(Mmio, RawPtr, Asm) {
+    let value = (op as u32) << 24u32;
+    var result = 0u32;
+    write(P0_OUTCLR, CS);
+    for bit in 0u32..clocks {
+        write(if value & (0x80000000u32 >> bit) != 0 { P0_OUTSET } else { P0_OUTCLR }, MOSI);
+        asm(".rept 16\n nop\n.endr");
+        write(P0_OUTSET, SCK);
+        asm(".rept 16\n nop\n.endr");
+        result = (result << 1u32) | (if read(P0_IN) & MISO != 0 { 1u32 } else { 0u32 });
+        write(P0_OUTCLR, SCK);
+    }
+    write(P0_OUTSET, CS);
+    return result & 0x00ffffffu32;
+}
+
+pub fn park() can(Mmio, RawPtr, Asm) {
+    if read(QSPI_ENABLE) != 0 { return; }
+    write(P0_OUTSET, CS);
+    write(P0_PIN_CNF + 25usize * 4usize, 3); // deselect before changing the bus
+    comptime if ROLE < 2 {
+        // WP# and HOLD# pulled high. Keep MISO as an input with a defined
+        // low level for an undriven pin, including a chip already asleep.
+        write(P0_PIN_CNF + 22usize * 4usize, 14);
+        write(P0_PIN_CNF + 23usize * 4usize, 14);
+        write(P0_PIN_CNF + 24usize * 4usize, 4);
+        write(P0_OUTCLR, SCK | MOSI);
+        write(P0_PIN_CNF + 20usize * 4usize, 3);
+        write(P0_PIN_CNF + 21usize * 4usize, 3);
+        let id = transfer(0x9f, 32); // RDID plus three response bytes
+        if id == P25Q16H || id == GD25Q16 {
+            asm(".rept 16\n nop\n.endr");
+            let _ = transfer(0xb9, 8); // Deep Power-Down only, no WREN or status writes
+        }
+        write(P0_PIN_CNF + 24usize * 4usize, 6);
+    }
+}

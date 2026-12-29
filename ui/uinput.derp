@@ -1,0 +1,59 @@
+// The only operation that can create a virtual keyboard is Output.open(true).
+// libevdev owns the uinput file descriptor and destroys it with the device.
+import peripherals.evdev.{KEY, KEYS, MODS, MEDIA};
+import rune.{UiError};
+
+@extern("C") fn libevdev_new() -> *mut u8;
+@extern("C") fn libevdev_free(dev: *mut u8);
+@extern("C") fn libevdev_set_name(dev: *mut u8, name: *u8);
+@extern("C") fn libevdev_set_id_bustype(dev: *mut u8, bus: i32);
+@extern("C") fn libevdev_enable_event_type(dev: *mut u8, kind: u32) -> i32;
+@extern("C") fn libevdev_enable_event_code(dev: *mut u8, kind: u32, code: u32, data: *u8) -> i32;
+@extern("C") fn libevdev_uinput_create_from_device(dev: *u8, handle: i32, out: *mut *mut u8) -> i32;
+@extern("C") fn libevdev_uinput_write_event(dev: *u8, kind: u32, code: u32, value: i32) -> i32;
+@extern("C") fn libevdev_uinput_destroy(dev: *mut u8);
+
+const MANAGED: i32 = -2i32;
+const BUS_VIRTUAL: i32 = 6i32;
+
+fn enable(dev: *mut u8, codes: Slice[u8]) -> Result[(), UiError] can(Ffi) {
+    for code in codes {
+        if code != 0 {
+            ensure(libevdev_enable_event_code(dev, KEY, code as u32, null_mut::[u8]()) == 0, UiError.Native);
+        }
+    }
+    return Ok(());
+}
+
+@not_send
+pub linear struct Output { handle: *mut u8 }
+
+impl Output {
+    pub fn open(requested: bool) -> Result[Output, UiError] can(Alloc, Ffi, Block) {
+        var handle = null_mut::[u8]();
+        if requested {
+            let dev = libevdev_new();
+            ensure(!ptr_is_null(dev), UiError.Native);
+            defer libevdev_free(dev);
+            libevdev_set_name(dev, c_literal("DerpPeripherals Slimboard Simulator"));
+            libevdev_set_id_bustype(dev, BUS_VIRTUAL);
+            ensure(libevdev_enable_event_type(dev, KEY) == 0, UiError.Native);
+            try enable(dev, KEYS[..]);
+            try enable(dev, MODS[..]);
+            try enable(dev, MEDIA[..]);
+            let rc = trust(RawPtr) { libevdev_uinput_create_from_device(dev, MANAGED, raw_mut(inout handle)) };
+            ensure(rc == 0 && !ptr_is_null(handle), UiError.Native);
+        }
+        return Ok(Output { handle: handle });
+    }
+
+    pub fn post(inout self, kind: u32, code: u8, down: bool) -> bool can(Ffi, Block) {
+        if ptr_is_null(self.handle) { return false; }
+        return libevdev_uinput_write_event(self.handle, kind, code as u32, if down { 1i32 } else { 0i32 }) == 0;
+    }
+
+    pub fn dispose(own self) can(Ffi, Block) {
+        let Output { handle } = move self;
+        if !ptr_is_null(handle) { libevdev_uinput_destroy(handle); }
+    }
+}

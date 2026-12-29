@@ -1,0 +1,95 @@
+import simulation.{Simulation};
+import matrix.{PRESS_US};
+import shortcut_workload.{PREFIXES, prime, shortcut};
+import chord_workload.{play};
+import hid.{Report};
+
+@test
+fn delayed_q_precedes_i_even_with_variable_radio_processing() can(Panic) {
+    // stress --seed 12345, variable timings + mouse, trial 6306. Merely
+    // receiving both letters is insufficient: the first report must be Q.
+    for mouse in [false, true] {
+        var s = Simulation.new(759612103586787985);
+        s.profile.seal_us = 147;
+        s.profile.verify_us = 142;
+        s.profile.derive_us = 1144;
+        s.profile.hello_us = 318;
+        s.profile.scan_us = 41;
+        s.set_mouse(mouse);
+        s.after(904);
+        let _ = play(inout s, false, false, 1246) ?? panic("missing Q/I");
+        let first = s.host.at(0) ?? panic("missing Q");
+        let last = s.host.at(2) ?? panic("missing I");
+        assert(first.value.down(20) && last.value.down(12));
+    }
+}
+
+@test
+fn cross_hand_prefix_survives_reversed_radio_arrivals() can(Panic) {
+    for warm in 0usize..4usize {
+        for mouse in [false, true] {
+            for prefix in PREFIXES {
+                for phase in [0u64, 45u64, 375u64, 580u64, 594u64, 614u64, 766u64, 909u64, 999u64] {
+                    var s = Simulation.new(461005u64 + phase);
+                    prime(inout s, warm);
+                    s.set_mouse(mouse);
+                    s.after(phase);
+                    assert(shortcut(inout s, prefix, 500));
+                }
+            }
+        }
+    }
+}
+
+@test
+fn one_hand_gaming_keeps_the_other_asleep() can(Panic) {
+    for warm in [1usize, 2usize] {
+        var s = Simulation.new(461005);
+        s.set_mouse(true);
+        prime(inout s, warm);
+        let key = if warm == 1 { 1usize } else { 8usize };
+        let other = 2usize - warm;
+        var fast = 0usize;
+        for i in 0u64..128u64 {
+            let n = s.host.count;
+            let start = s.clock.now;
+            s.key(key, true);
+            s.after(22000);
+            let down = s.host.at(n) ?? panic("missing gaming press");
+            let elapsed = down.at - start;
+            if elapsed < (PRESS_US as u64) + 2000u64 { fast += 1usize; }
+            assert(elapsed < (PRESS_US as u64) + 8000u64);
+            s.key(key, false);
+            s.after(27000u64 + i * 173u64 % 1000u64);
+            assert(s.host.count == n + 2u64 && s.host.last == Report.empty());
+        }
+        assert(fast > 64 && s.halves[other].meter.wakeups == 0);
+    }
+}
+
+@test
+fn modifiers_following_a_letter_do_not_change_the_first_report() can(Panic) {
+    for warm in 0usize..4usize {
+        for phase in [0u64, 453u64, 614u64, 754u64, 909u64, 999u64] {
+            for key in [1usize, 8usize] {
+                let mod = if key == 1 { 40usize } else { 24usize };
+                var s = Simulation.new(7818u64 + phase);
+                prime(inout s, warm);
+                s.set_mouse(true);
+                s.after(phase);
+                let start = s.host.count;
+                s.key(key, true);
+                s.after(750);
+                s.key(mod, true);
+                s.after(30000);
+                let report = s.host.at(start) ?? panic("missing first report");
+                assert(report.value.mods == 0 && report.value.down(if key == 1 { 20u8 } else { 12u8 }));
+                s.key(mod, false);
+                s.after(12000);
+                s.key(key, false);
+                s.after(80000);
+                assert(s.host.last == Report.empty());
+            }
+        }
+    }
+}

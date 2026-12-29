@@ -1,0 +1,83 @@
+import std.core.math.{sin_f64, cos_f64, abs_f64, max_f64, sqrt_f64};
+import std.alloc.vec.{Vec};
+import rune.{ImageHandle, Frame, UiError, UiStyle};
+import peripherals.layout.{geometry};
+
+pub const UNIT: f64 = 74.0f64;
+
+pub struct Cap {
+    pub x: f32, pub y: f32, pub w: f32, pub h: f32,
+    sine: f64, cosine: f64,
+}
+
+// ZMK encodes positions in hundredths of a unit and angles in centidegrees.
+// Rotate the centre around the actual hinge, not the corner of the key.
+pub fn cap(pos: usize) -> Cap {
+    let g = geometry(pos);
+    let angle = (g.rot as f64) * 3.141592653589793f64 / 18000.0f64;
+    let s = sin_f64(angle);
+    let c = cos_f64(angle);
+    let x = ((g.x - g.rx) as f64) + (g.w as f64) * 0.5f64;
+    let y = ((g.y - g.ry) as f64) + (g.h as f64) * 0.5f64;
+    return Cap {
+        x: (82.0f64 + ((g.rx as f64) + x * c - y * s) * UNIT / 100.0f64) as f32,
+        y: (116.0f64 + ((g.ry as f64) + x * s + y * c) * UNIT / 100.0f64) as f32,
+        w: ((g.w as f64) * UNIT / 100.0f64 - 8.0f64) as f32,
+        h: ((g.h as f64) * UNIT / 100.0f64 - 10.0f64) as f32,
+        sine: s, cosine: c,
+    };
+}
+
+fn distance(k: Cap, dx: f64, dy: f64) -> f64 {
+    let x = abs_f64(dx * k.cosine + dy * k.sine) - (k.w as f64) * 0.5f64 + 9.0f64;
+    let y = abs_f64(-dx * k.sine + dy * k.cosine) - (k.h as f64) * 0.5f64 + 9.0f64;
+    let a = max_f64(0.0f64, x);
+    let b = max_f64(0.0f64, y);
+    return sqrt_f64(a * a + b * b) - 9.0f64;
+}
+
+pub fn hit(x: f32, y: f32) -> Option[usize] {
+    for pos in 0usize..42usize {
+        let k = cap(pos);
+        if distance(k, (x - k.x) as f64, (y - k.y) as f64) <= 0.0f64 { return Some(pos); }
+    }
+    return None;
+}
+
+// Rune retains the four reusable alpha masks. Labels stay upright even on
+// the tilted thumbs, and hit testing uses the exact same transform.
+fn mask(pos: usize) -> ImageHandle can(Alloc, Panic) {
+    let k = cap(pos);
+    let mut_bytes = try Vec::[u8].filled(256usize * 256usize * 4usize, 255u8) else |e| panic("mask allocation");
+    var bytes = move mut_bytes;
+    for y in 0usize..256usize {
+        for x in 0usize..256usize {
+            let d = distance(k, (x as f64) * 0.5f64 - 63.75f64, (y as f64) * 0.5f64 - 63.75f64);
+            let coverage = if d < -0.25f64 { 255u8 } else if d > 0.25f64 { 0u8 }
+                else { ((0.25f64 - d) * 510.0f64) as u8 };
+            let _ = bytes.set((y * 256usize + x) * 4usize + 3usize, coverage);
+        }
+    }
+    return ImageHandle.new(256, 256, 1024, move bytes) ?? panic("mask handle");
+}
+
+@derive(std.core.dispose.Dispose)
+pub linear struct Thumbs {
+    space: ImageHandle, num: ImageHandle, sym: ImageHandle, shift: ImageHandle,
+}
+
+impl Thumbs {
+    pub fn new() -> Thumbs can(Alloc, Panic) {
+        return Thumbs { space: mask(37), num: mask(38), sym: mask(39), shift: mask(40) };
+    }
+
+    pub fn draw(self, f: Frame, pos: usize, style: UiStyle) -> Result[(), UiError] can(Alloc, Ffi) {
+        return match pos {
+            37usize => f.image_handle(self.space, 0, style),
+            38usize => f.image_handle(self.num, 0, style),
+            39usize => f.image_handle(self.sym, 0, style),
+            40usize => f.image_handle(self.shift, 0, style),
+            _ => Err(UiError.Invalid),
+        };
+    }
+}

@@ -1,0 +1,133 @@
+// The low 21 bits of an authenticated STATE remain the complete matrix.
+// The other 11 bits carry a TX level, VBUS and either a *new* voltage or
+// RESETREAS. No extra radio packets, timers, keys or changes to timestamps.
+import matrix.{ALL_KEYS};
+import timebase.{remaining};
+
+pub const SAMPLE_US: u32 = 60000000u32;
+const UNKNOWN: u32 = 0xffffffffu32;
+const INVALID: u8 = 221u8;
+const RESET: u8 = 240u8;
+
+// XIAO BLE AIN7, 12 bit single ended, 0.6 V / (1/6), 1 M + 510 k.
+// 3600 * 151 / (4096 * 51) reduces to 11325 / 4352 mV per count.
+pub fn from_adc(raw: u16) -> u16 {
+    if raw == 0 || raw >= 4095 { return 0; }
+    let mv = ((raw as u32) * 11325u32 + 2176u32) / 4352u32;
+    return if mv < 2410 || mv > 4600 { 0u16 } else { mv as u16 };
+}
+
+// Same endpoints as ZMK's Li-ion approximation. A USB-powered reading
+// can reflect the charger voltage even with no cell connected.
+pub fn percent(mv: u16, vbus: bool) -> u8 {
+    if vbus || mv == 0 { return 255; }
+    if mv <= 3450 { return 0; }
+    if mv >= 4200 { return 100; }
+    return ((((mv as u32) - 3450u32) * 100u32 + 375u32) / 750u32) as u8;
+}
+
+pub struct Battery {
+    pub enabled: bool = false,
+    pub vbus: bool = false,
+    pub reset: u8 = 0u8,
+    sampled: bool = false,
+    at: u32 = 0u32,
+    code: u8 = 0u8,
+}
+
+impl Battery {
+    pub fn absent() -> Battery { return Battery { ..default }; }
+
+    pub fn new(reset: u32) -> Battery {
+        return Battery { enabled: true, reset: (reset & 15u32) as u8, ..default };
+    }
+
+    // Called on matrix activity only. A 24-bit RTC wrap while asleep
+    // invalidates the interval even if the sampled counter looks recent.
+    pub fn due(inout self, now: u32, wrapped: bool, vbus: bool) -> bool {
+        if self.sampled && !wrapped && self.vbus == vbus && remaining(now, self.at, SAMPLE_US) != 0 { return false; }
+        self.vbus = vbus;
+        self.sampled = true;
+        self.at = now;
+        self.code = 0;
+        return true;
+    }
+
+    pub fn measured(inout self, mv: u16) {
+        self.code = if mv >= 2410 && mv <= 4600 { ((mv - 2395u16) / 10u16) as u8 } else { INVALID };
+    }
+
+    pub fn state(inout self, keys: u32, dbm: u8, now: u32) -> u32 {
+        if !self.enabled { return keys; }
+        let level = if dbm == 8 { 3u32 } else if dbm == 4 { 2u32 } else { 1u32 };
+        let data = if self.code != 0 && now -% self.at < 1000000 { self.code } else { RESET | self.reset };
+        self.code = 0;
+        return keys | (level << 30u32) | (if self.vbus { 1u32 << 29u32 } else { 0u32 })
+            | ((data as u32) << 21u32);
+    }
+}
+
+pub fn valid_state(word: u32) -> bool {
+    if word <= ALL_KEYS { return true; }
+    let data = (word >> 21u32) as u8;
+    return word >> 30u32 != 0 && data != 0 && (data <= INVALID || data >= RESET);
+}
+
+fn age(value: u32, delta: u32) -> u32 {
+    if value == UNKNOWN { return UNKNOWN; }
+    return if delta >= UNKNOWN - value { UNKNOWN - 1u32 } else { value + delta };
+}
+
+pub struct Link {
+    pub accepted: u32 = 0u32,
+    pub duplicates: u32 = 0u32,
+    pub expired: u32 = 0u32,
+    pub last_ms: u32 = UNKNOWN,
+    pub sample_ms: u32 = UNKNOWN,
+    pub mv: u16 = 0u16,
+    pub tx_dbm: u8 = 255u8,
+    pub flags: u8 = 0u8,
+    pub reset: u16 = 0xffffu16,
+}
+
+impl Link {
+    pub fn advance(inout self, ms: u32) {
+        self.last_ms = age(self.last_ms, ms);
+        self.sample_ms = age(self.sample_ms, ms);
+    }
+
+    // Only after authentication, sequence and extension checks. Never
+    // refresh a sample or a lease on a duplicate or a corrupted frame.
+    pub fn observe(inout self, word: u32) {
+        self.accepted = self.accepted +% 1u32;
+        self.last_ms = 0;
+        let flags = if word <= ALL_KEYS { 0u8 } else { 2u8 | (((word >> 29u32) as u8) & 1u8) };
+        if flags != self.flags {
+            self.mv = 0;
+            self.sample_ms = UNKNOWN;
+            self.reset = 0xffff;
+        }
+        self.flags = flags;
+        if flags == 0 { self.tx_dbm = 255; return; }
+        self.tx_dbm = (((word >> 30u32) - 1u32) * 4u32) as u8;
+        let data = (word >> 21u32) as u8;
+        if data >= RESET { self.reset = (data & 15u8) as u16; }
+        else if data == INVALID { self.mv = 0; self.sample_ms = UNKNOWN; }
+        else { self.mv = 2400u16 + (data as u16) * 10u16; self.sample_ms = 0; }
+    }
+
+    pub fn encode(self, reply_dbm: u8, inout data: [u8; 60], at: usize) {
+        let fields = [self.accepted, self.duplicates, self.expired, self.last_ms, self.sample_ms];
+        for i in 0usize..5usize {
+            for j in 0usize..4usize { data[at + i * 4usize + j] = (fields[i] >> ((j as u32) * 8u32)) as u8; }
+        }
+        data[at + 20usize] = self.mv as u8;
+        data[at + 21usize] = (self.mv >> 8u32) as u8;
+        data[at + 22usize] = self.tx_dbm;
+        data[at + 23usize] = reply_dbm;
+        data[at + 24usize] = self.flags;
+        data[at + 25usize] = percent(self.mv, self.flags & 1u8 != 0);
+        data[at + 26usize] = self.reset as u8;
+        data[at + 27usize] = (self.reset >> 8u32) as u8;
+    }
+}

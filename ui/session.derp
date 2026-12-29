@@ -1,0 +1,112 @@
+import std.alloc.str.{StrBuf};
+import std.core.time.{Instant, Duration};
+import std.linux.time.{monotonic};
+import rune.{Frame, Event, UiError};
+import controller.{Desk, NONE, USB, LEFT, RIGHT};
+import peripherals.timeline.{input};
+import panel.{Canvas};
+import keycaps.{Thumbs};
+import peripherals.evdev.{Relay};
+import uinput.{Output};
+import peripherals.timebase.{NEVER};
+
+@not_send
+pub linear struct Window {
+    pub desk: Desk, pub thumbs: Thumbs, pub live: bool,
+    pub output: Output, pub relay: Relay, pub log: StrBuf,
+}
+
+impl Window {
+    pub fn dispose(own self) can(Alloc, Ffi, Block) {
+        let Window { desk: _, thumbs, live: _, output, relay, log } = move self;
+        (move log).dispose();
+        var old = relay;
+        var sink = move output;
+        let _ = old.clear(inout sink);
+        (move sink).dispose();
+        (move thumbs).dispose();
+    }
+}
+
+pub fn display(inout w: Window, f: Frame, event: Event) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    var now = Instant.at_ns(0);
+    if w.live {
+        now = try monotonic() else |e| return Err(UiError.Native);
+        try w.desk.sync(now) else |e| return Err(UiError.Application);
+    }
+    let area = Canvas.fit(w.desk);
+    match event {
+        Event.Start => {},
+        Event.Poll => {},
+        Resize(width, height) => {
+            if width == 0 || height == 0 { return Ok(()); }
+            w.desk.width = width;
+            w.desk.height = height;
+        },
+        Hover(id, x, y) => {
+            let item = area.contact(x, y) ?? w.desk.index(id);
+            if item == w.desk.hover { return Ok(()); }
+            w.desk.hover = item;
+        },
+        Event.PointerLeave => { w.desk.hover = NONE; },
+        Event.PointerCancel => {
+            try w.desk.lift(inout w.log) else |e| return Err(UiError.Application);
+            w.desk.hover = NONE;
+        },
+        FocusChanged(focused) => {
+            w.desk.focused = focused;
+            // Closing a paused experiment sends FocusChanged(false) first.
+            // Retain its pins for replay. Never retain real output on blur.
+            if !focused && (!w.desk.paused || w.desk.uinput) {
+                try w.desk.release(inout w.log) else |e| return Err(UiError.Application);
+            }
+        },
+        PointerDown(id, button, x, y) => {
+            let i = w.desk.index(id);
+            if button == 1 && (i == LEFT || i == RIGHT) && !w.desk.uinput {
+                let bit = 1u32 << ((i - LEFT) as u32);
+                try input(inout w.desk.sim, inout w.log, "vbus", (w.desk.sim.vbus as u32) ^ bit) else |e| return Err(UiError.Application);
+            } else if button == 1 && i == USB && !w.desk.uinput {
+                try input(inout w.desk.sim, inout w.log, "suspend", 1) else |e| return Err(UiError.Application);
+            } else if button <= 1 {
+                if let Some(pos) = area.contact(x, y) {
+                    try w.desk.contact(pos, button == 1, inout w.log) else |e| return Err(UiError.Application);
+                }
+            }
+        },
+        PointerUp(_, button, _, _) => {
+            if button == 0 { try w.desk.lift(inout w.log) else |e| return Err(UiError.Application); }
+        },
+        Press(id) => {
+            let index = w.desk.index(id);
+            // Mouse contacts are already handled by down/up. Enter on a
+            // focused key and accessible activations toggle the same latch.
+            if index >= 42 || f.pointer_mods() == None {
+                try w.desk.action(index, inout w.log) else |e| return Err(UiError.Application);
+            }
+        },
+        KeyDown(key, _) => {
+            if key == 65307 { try w.desk.release(inout w.log) else |e| return Err(UiError.Application); }
+            // Avoid feeding an emitted Enter/Space back into a focused button.
+            if w.desk.uinput || key == 65307 { f.consume_key(); }
+        },
+        _ => return Ok(()),
+    }
+    if w.live {
+        if w.desk.uinput {
+            let active = w.desk.focused && !w.desk.paused && w.desk.sim.dongle;
+            let quiet = w.desk.sim.halves[0].sleeping() && w.desk.sim.halves[1].sleeping()
+                && w.desk.sim.hub.keys.usb.count == 0 && !w.desk.sim.air.keyboard_pending()
+                && w.desk.sim.hub.keys.masks == [0u32; 2]
+                && w.desk.sim.hub.keys.delay(w.desk.sim.clock.now as u32) == NEVER;
+            ensure(w.relay.update(inout w.output, w.desk.sim.host, active, quiet), UiError.Application);
+            w.desk.muted = w.relay.blocked;
+        }
+        if w.desk.paused { f.arm(now, None); }
+        else {
+            let idle = w.desk.sim.halves[0].sleeping() && w.desk.sim.halves[1].sleeping() && !w.desk.sim.mouse;
+            f.arm(now, now.after(Duration.from_ns(if idle { 100000000u64 } else { 20000000u64 })));
+        }
+    }
+    return Canvas.fit(w.desk).draw(w.desk, w.thumbs, f);
+}

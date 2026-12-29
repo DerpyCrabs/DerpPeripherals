@@ -1,0 +1,450 @@
+// Long, deterministic release-mode verification. Run separately from the
+// sanitizer suite so a failed seed can also be rerun quickly on Linux.
+import std.core.effect.{SeededRng};
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{println};
+import simulation.{Simulation};
+import layout.{HOLD_US};
+import standby.{PERIOD};
+import hid.{Report};
+import chord_workload.{play, roll, boundary};
+import shortcut_workload.{PREFIXES, prime, shortcut};
+
+fn sessions(inout s: Simulation, mode: usize) can(Panic) {
+    if mode == 0 { return; }
+    for pos in [1usize, 8usize] {
+        s.key(pos, true);
+        s.after(16000);
+        s.key(pos, false);
+        s.after(30000);
+    }
+    s.after(if mode == 1 { 2000000u64 } else { 900000000u64 });
+}
+
+fn adjacent() -> bool can(Panic, Alloc, Block) {
+    let intervals = [4000u64, 6500u64, 8000u64, 9500u64, 14000u64, 16000u64, 18000u64, 20000u64];
+    var bad = 0usize;
+    for mode in 0usize..3usize {
+        for a in [16usize, 19usize] {
+            for delay in intervals {
+                for phase in 0u64..1000u64 {
+                    var s = Simulation.new(346098u64 + phase);
+                    sessions(inout s, mode);
+                    s.set_mouse(true);
+                    s.after(phase);
+                    if !roll(inout s, a, 35usize - a, delay) {
+                        if bad < 3 {
+                            var msg = StrBuf.new();
+                            defer (move msg).dispose();
+                            if fmt_into(inout msg, "mismatch mode={} first={} offset={} phase={}",
+                                mode as u64, a as u64, delay as u64, phase as u64) == Ok(()) {
+                                println(msg.as_slice());
+                            }
+                        }
+                        bad += 1usize;
+                    }
+                }
+            }
+        }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "F/J contacts=48000 wrong_sequence={}", bad as u64) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+fn combo_deadline() -> bool can(Alloc, Block, Panic) {
+    let gaps = [35000u64, 44000u64, 47000u64, 48000u64, 49000u64, 49999u64,
+        50000u64, 50001u64, 51000u64, 52000u64, 53000u64, 54000u64, 57000u64, 60000u64];
+    var bad = 0u32;
+    var count = 0u32;
+    for warm in 0usize..4usize {
+        for mouse in [false, true] {
+            for a in [16usize, 19usize] {
+                for gap in gaps {
+                    for phase in 0u64..1000u64 {
+                        var s = Simulation.new(134523u64 + phase);
+                        prime(inout s, warm);
+                        s.set_mouse(mouse);
+                        s.after(phase);
+                        count += 1u32;
+                        if !boundary(inout s, a, 35usize - a, gap) {
+                            if bad < 3 {
+                                var msg = StrBuf.new();
+                                defer (move msg).dispose();
+                                if fmt_into(inout msg, "combo warm={} mouse={} first={} gap={} phase={}",
+                                    warm as u64, mouse, a as u64, gap, phase) == Ok(()) {
+                                    println(msg.as_slice());
+                                }
+                            }
+                            bad += 1u32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "combo_boundary={} wrong_sequence={}", count, bad) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+// Compare the dongle's decision to the debounced edges at the source.
+// Next S must produce precisely S or the one-shot Super + Left.
+fn toggle_case(mouse: bool, fault: usize, duration: u64, phase: u64) -> bool can(Panic) {
+    var s = Simulation.new(31771u64 + phase);
+    s.set_mouse(mouse);
+    s.after(10000u64 + phase * 12u64);
+    s.key(38, true);
+    s.after(24000);
+    if fault == 1 { s.air.faults.burst = 4; }
+    s.key(12, true);
+    s.after(duration);
+    let down = s.halves[0].scanner.settled_at;
+    if fault == 2 { s.air.faults.burst = 4; }
+    if fault == 3 { s.air.faults.blackout = true; }
+    s.key(12, false);
+    s.after(24000);
+    let tap = s.halves[0].scanner.settled_at -% down < HOLD_US;
+    s.air.faults.blackout = false;
+    s.after(62000);
+    s.key(38, false);
+    s.after(64000);
+    if s.hub.keys.layer() != (if tap { 4usize } else { 0usize }) || s.host.count != 0 { return false; }
+    s.key(14, true);
+    s.after(64000);
+    s.key(14, false);
+    s.after(64000);
+    var expected = Report.empty();
+    if tap { expected.add(80, 8); } else { expected.add(22, 0); }
+    let first = s.host.at(0) ?? return false;
+    if s.hub.keys.layer() != 0 || first.value != expected || s.host.last != Report.empty() { return false; }
+    if !tap { return s.host.count == 2; }
+    // Left must be released one HID poll before its implicit Super.
+    let up = s.host.at(1) ?? return false;
+    var modifier = Report.empty();
+    modifier.add(0, 8);
+    return s.host.count == 3 && up.value == modifier;
+}
+
+fn toggle_deadline() -> bool can(Alloc, Block, Panic) {
+    let intervals = [155u64, 180u64, 188u64, 192u64, 194u64, 195u64, 196u64, 197u64,
+        198u64, 199u64, 200u64, 201u64, 204u64, 208u64, 212u64, 228u64];
+    var bad = 0u32;
+    var count = 0u32;
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    for mouse in [false, true] {
+        for fault in 0usize..4usize {
+            for ms in intervals {
+                for phase in 0u64..80u64 {
+                    count += 1u32;
+                    if !toggle_case(mouse, fault, ms * 1000u64, phase) {
+                        if bad < 3 {
+                            try fmt_into(inout out, "MT4 mouse={} fault={} ms={} phase={}\n", mouse, fault, ms, phase) else |e| return false;
+                        }
+                        bad += 1u32;
+                    }
+                }
+            }
+        }
+    }
+    try fmt_into(inout out, "toggle_boundary={} wrong_sequence={}", count, bad) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+// Keep a real key down through an outage. A too-early expiry creates
+// a second keystroke. A complete lack of reports can also hide a failure
+// to reacquire the held key until the next press.
+fn held_fades() -> bool can(Alloc, Block, Panic) {
+    let durations = [10u64, 30u64, 40u64, 50u64, 70u64, 90u64, 100u64, 120u64, 140u64, 160u64];
+    var count = 0u32;
+    var short = 0u32;
+    var expired = 0u32;
+    var worst = 0u64;
+    for mouse in [false, true] {
+        for duration in durations {
+            for phase in 0u64..160u64 {
+                for pos in [1usize, 8usize] {
+                    var s = Simulation.new(663554u64 + phase);
+                    s.set_mouse(mouse);
+                    s.after(phase * 719u64 % 1000u64);
+                    s.key(pos, true);
+                    s.after(30000u64 + phase * 1000u64);
+                    var expected = Report.empty();
+                    expected.add(if pos == 1 { 20u8 } else { 12u8 }, 0);
+                    let initial = s.host.count == 1 && s.host.last == expected;
+                    s.air.faults.blackout = true;
+                    s.after(duration * 1000u64);
+                    s.air.faults.blackout = false;
+                    let restored = s.clock.now;
+                    s.after(500000);
+                    count += 1u32;
+                    if duration <= 90 { short += 1u32; }
+                    var valid = initial && s.host.last == expected;
+                    if s.hub.expired != 0 {
+                        expired += 1u32;
+                        let up = s.host.at(1) ?? return false;
+                        let down = s.host.at(2) ?? return false;
+                        valid = valid && duration > 90 && s.host.count == 3 && up.value == Report.empty()
+                            && down.at >= restored && down.at - restored < 30000;
+                        if valid && down.at - restored > worst { worst = down.at - restored; }
+                    } else { valid = valid && s.host.count == 1; }
+                    let before = s.host.count;
+                    s.key(pos, false);
+                    s.after(500000);
+                    if !valid || s.host.last != Report.empty() || s.host.count != before + 1u64 {
+                        var msg = StrBuf.new();
+                        defer (move msg).dispose();
+                        if fmt_into(inout msg, "held fade mouse={} pos={} ms={} phase={} expired={}",
+                            mouse, pos as u64, duration, phase, s.hub.expired) == Ok(()) {
+                            println(msg.as_slice());
+                        }
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "held_fades={} uninterrupted_short={} longer_expiries={} worst_restore_us={}",
+        count, short, expired, worst) else |e| return false;
+    println(out.as_slice());
+    return true;
+}
+
+fn vary(inout s: Simulation, inout random: SeededRng) {
+    // Sensitivity ranges in microseconds, not measurements.
+    s.profile.seal_us = 110u64 + random.next_u64() % 51u64;
+    s.profile.verify_us = 105u64 + random.next_u64() % 61u64;
+    s.profile.derive_us = 800u64 + random.next_u64() % 350u64;
+    s.profile.hello_us = 300u64 + random.next_u64() % 130u64;
+    s.profile.scan_us = 40u64 + random.next_u64() % 25u64;
+}
+
+fn mixed(inout random: SeededRng, mouse: bool, variable: bool) -> bool can(Alloc, Block, Panic) {
+    var bad = 0usize;
+    var late_first = 0usize;
+    var late_both = 0usize;
+    var worst = 0u64;
+    var retries = 0u64;
+    for trial in 0usize..24000usize {
+        let seed = random.next_u64();
+        var s = Simulation.new(seed);
+        let phase = random.next_u64() % 1000u64;
+        let skew = random.next_u64() % 2501u64;
+        let reverse = random.next_u64() % 2u64 != 0;
+        if variable { vary(inout s, inout random); }
+        s.set_mouse(mouse);
+        s.after(phase);
+        let enter = trial % 2usize != 0;
+        if let Some(obs) = play(inout s, enter, reverse, skew) {
+            if !enter && obs.first_us >= 20000 { late_first += 1usize; }
+            if obs.full_us >= 20000 { late_both += 1usize; }
+            if worst < obs.full_us { worst = obs.full_us; }
+        } else {
+            if bad < 3 {
+                var msg = StrBuf.new();
+                defer (move msg).dispose();
+                if fmt_into(inout msg, "mismatch trial={} seed={} phase={} skew={} reverse={} enter={}",
+                    trial as u64, seed, phase, skew, reverse, enter) == Ok(()) {
+                    println(msg.as_slice());
+                }
+            }
+            bad += 1usize;
+        }
+        retries += s.halves[0].meter.retries + s.halves[1].meter.retries;
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "pairs=24000 variable={} mouse={} wrong_sequence={} first_qi_20ms={} full_20ms={} worst_us={} retries={}",
+        variable, mouse, bad, late_first, late_both, worst, retries) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+fn shortcuts() -> bool can(Alloc, Block, Panic) {
+    var bad = 0usize;
+    var trials = 0usize;
+    for warm in 0usize..4usize {
+        for mouse in [false, true] {
+            for key in PREFIXES {
+                // In asymmetric sessions, cover both transmission orders
+                // with Ctrl and Shift. Key identity is hidden on air.
+                if (warm == 1 || warm == 2) && key != 24 && key != 40 { continue; }
+                for lead in [500u64, 1500u64, 2500u64, 5000u64, 9000u64, 15000u64] {
+                    for phase in 0u64..1000u64 {
+                        var s = Simulation.new(461005u64 + phase);
+                        prime(inout s, warm);
+                        s.set_mouse(mouse);
+                        s.after(phase);
+                        trials += 1usize;
+                        if !shortcut(inout s, key, lead) {
+                            if bad < 3 {
+                                var msg = StrBuf.new();
+                                defer (move msg).dispose();
+                                if fmt_into(inout msg, "shortcut warm={} mouse={} key={} lead={} phase={}",
+                                    warm as u64, mouse, key as u64, lead, phase) == Ok(()) {
+                                    println(msg.as_slice());
+                                }
+                            }
+                            bad += 1usize;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "shortcuts={} wrong_sequence={}", trials as u64, bad as u64) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+// Complete sweep of a short Q or I tap across one receiver period. The
+// host intentionally resumes after key-up, so retaining only the current
+// mask would lose every tap. Measure request time separately from the OS.
+fn usb_sleep() -> bool can(Alloc, Block, Panic) {
+    var bad = 0u32;
+    var worst = 0u64;
+    var late = 0u32;
+    for warm in [false, true] {
+        for pos in [1usize, 8usize] {
+            var key = Report.empty();
+            key.add(if pos == 1 { 20u8 } else { 12u8 }, 0);
+            for phase in 0u32..PERIOD {
+                var s = Simulation.new(75622u64 + phase as u64);
+                if warm {
+                    s.key(pos, true);
+                    s.after(30000);
+                    s.key(pos, false);
+                    s.after(30000);
+                }
+                let count = s.host.count;
+                s.suspend(true);
+                s.after((2u32 * PERIOD + phase) as u64);
+                let start = s.clock.now;
+                s.key(pos, true);
+                s.after(11000);
+                s.key(pos, false);
+                s.after(49000);
+                let quiet = s.host.count == count;
+                s.resume();
+                s.after(24000);
+                let first = match s.host.at(count) { Some(report) => report.value, None => Report.empty() };
+                if !quiet || s.host.wake_requests != 1 || s.host.count != count + 2u64
+                    || s.host.last != Report.empty() || first != key {
+                    if bad < 3 {
+                        var msg = StrBuf.new();
+                        defer (move msg).dispose();
+                        if fmt_into(inout msg, "suspend mismatch warm={} pos={} phase={}", warm, pos, phase) == Ok(()) {
+                            println(msg.as_slice());
+                        }
+                    }
+                    bad += 1u32;
+                } else {
+                    let delay = s.host.last_wake - start;
+                    if delay >= 20000 { late += 1u32; }
+                    if delay > worst { worst = delay; }
+                }
+            }
+        }
+    }
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    try fmt_into(inout out, "usb_suspend={} wrong_sequence={} request_20ms={} worst_request_us={}",
+        PERIOD * 4u32, bad, late, worst) else |e| return false;
+    println(out.as_slice());
+    return bad == 0 && late == 0;
+}
+
+enum Wake { Single, DongleReset, Pair, Shortcut }
+
+fn rested_input(inout s: Simulation, mode: Wake, i: usize) -> Option[u64] can(Panic) {
+    let begin = s.clock.now;
+    let n = s.host.count;
+    let lead = i as u64 * 1579u64 % 2501u64;
+    if mode == Wake.Pair {
+        let both = try play(inout s, i % 3usize == 0, i % 2usize == 0, lead);
+        return Some(both.full_us);
+    }
+    if mode == Wake.Shortcut {
+        if !shortcut(inout s, PREFIXES[i / 1000usize], 500u64 + lead) { return None; }
+    } else {
+        let left = i % 2usize == 0;
+        let pos = if left { 1usize } else { 8usize };
+        s.key(pos, true);
+        s.after(21000);
+        s.key(pos, false);
+        s.after(40000);
+        var expected = Report.empty();
+        expected.add(if left { 20u8 } else { 12u8 }, 0);
+        let down = try s.host.at(n);
+        if s.host.count != n + 2u64 || down.value != expected || s.host.last != Report.empty() { return None; }
+    }
+    let first = try s.host.at(n);
+    return Some(first.at - begin);
+}
+
+fn rested(mouse: bool, mode: Wake, name: Slice[u8]) -> bool can(Alloc, Block, Panic) {
+    var bad = 0usize;
+    var late = 0usize;
+    var worst = 0u64;
+    var sum = 0u64;
+    var frames = 0u64;
+    let count = if mode == Wake.Shortcut { 5000usize } else { 3000usize };
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    for i in 0usize..count {
+        var s = Simulation.new(4750658u64 + i as u64);
+        prime(inout s, 3);
+        let events = s.clock.events;
+        s.after(900000000);
+        if s.clock.events != events { return false; }
+        if mode == Wake.DongleReset { s.reset(2); }
+        s.set_mouse(mouse);
+        s.after(9000u64 + (i % 1000usize) as u64);
+        let before = s.halves[0].meter.attempts + s.halves[1].meter.attempts;
+        if let Some(wait) = rested_input(inout s, mode, i) {
+            if wait >= 20000 { late += 1usize; }
+            if wait > worst { worst = wait; }
+            sum += wait;
+        } else {
+            if bad < 3 { try fmt_into(inout out, "failed_trial={} ", i) else |e| return false; }
+            bad += 1usize;
+        }
+        frames += s.halves[0].meter.attempts + s.halves[1].meter.attempts - before;
+    }
+    try fmt_into(inout out, "idle_15min={} mouse={} n={} wrong_sequence={} at_least_20ms={} mean_us={} worst_us={} tx={}",
+        name, mouse, count, bad, late, sum / (count as u64), worst, frames) else |e| return false;
+    println(out.as_slice());
+    return bad == 0;
+}
+
+pub fn stress(seed: u64) -> bool can(Alloc, Block, Panic) {
+    var rng = SeededRng.new(seed);
+    var passed = adjacent();
+    for variable in [false, true] {
+        for mouse in [false, true] {
+            if !mixed(inout rng, mouse, variable) { passed = false; }
+        }
+    }
+    if !shortcuts() { passed = false; }
+    if !usb_sleep() { passed = false; }
+    if !combo_deadline() { passed = false; }
+    if !toggle_deadline() { passed = false; }
+    if !held_fades() { passed = false; }
+    for mouse in [false, true] {
+        if !rested(mouse, Wake.Single, "single") { passed = false; }
+        if !rested(mouse, Wake.DongleReset, "dongle_reset") { passed = false; }
+        if !rested(mouse, Wake.Pair, "pair") { passed = false; }
+        if !rested(mouse, Wake.Shortcut, "shortcut") { passed = false; }
+    }
+    return passed;
+}

@@ -1,0 +1,857 @@
+// Synthetic fixture unit tests for dongle HID Feature Reports 3, 4, and optional 6 diagnostics.
+// No /dev or hardware access.
+
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_eq};
+import hidraw.{HIDIOCGRDESCSIZE, HIDIOCGRDESC, HIDIOCGRAWINFO, HIDIOCSBOOT, hidiocgrawname, hidiocgfeature};
+import report.{
+    BUS_USB, DONGLE_PID, DONGLE_VID, DiagError, DeviceInfo, HALF_AGE_UNKNOWN,
+    HALF_BATTERY_UNKNOWN, HALF_FLAG_HAS_TELEMETRY, HALF_FLAG_USB_VBUS, HALF_PERCENT_UNKNOWN,
+    HALF_TX_DBM_UNKNOWN, HALVES_FEATURE_REPORT_LEN, HALVES_REPORT_DATA_LEN, MAX_STACK_BYTES,
+    REPORT_ID_DIAGNOSTIC, REPORT_ID_HALVES, REPORT_ID_STACK_USED, STATE_MOUNTED, STATE_PENDING,
+    STATE_READY, format_report, has_boot_feature, has_diagnostic_feature_report,
+    has_halves_feature, identify, is_dongle_name, parse_feature_response,
+    parse_halves_feature_response, parse_halves_report, parse_report,
+    parse_stack_feature_response, parse_stack_used, read_diagnostic, validate_hidraw_path,
+};
+
+// Exact vendor diagnostic collection (Feature Reports 3 and 4) from board/usb.c.
+const DONGLE_DIAG_DESC: [u8; 31] = [
+    0x06u8, 0x00u8, 0xFFu8, // Usage Page (Vendor Defined 0xFF00)
+    0x09u8, 0x01u8,         // Usage (0x01)
+    0xA1u8, 0x01u8,         // Collection (Application)
+    0x85u8, 0x03u8,         //   Report ID (3)
+    0x09u8, 0x02u8,         //   Usage (0x02)
+    0x15u8, 0x00u8,         //   Logical Minimum (0)
+    0x26u8, 0xFFu8, 0x00u8, //   Logical Maximum (255)
+    0x75u8, 0x08u8,         //   Report Size (8)
+    0x95u8, 0x24u8,         //   Report Count (36)
+    0xB1u8, 0x02u8,         //   Feature (Data, Var, Abs)
+    0x85u8, 0x04u8,         //   Report ID (4)
+    0x09u8, 0x03u8,         //   Usage (0x03)
+    0x95u8, 0x04u8,         //   Report Count (4)
+    0xB1u8, 0x02u8,         //   Feature (Data, Var, Abs)
+    0xC0u8,                 // End Collection
+];
+
+// Legacy Report-3-only vendor collection (must be rejected now that Report 4 is required).
+const OLD_DIAG_ONLY_DESC: [u8; 23] = [
+    0x06u8, 0x00u8, 0xFFu8,
+    0x09u8, 0x01u8,
+    0xA1u8, 0x01u8,
+    0x85u8, 0x03u8,
+    0x09u8, 0x02u8,
+    0x15u8, 0x00u8,
+    0x26u8, 0xFFu8, 0x00u8,
+    0x75u8, 0x08u8,
+    0x95u8, 0x20u8,
+    0xB1u8, 0x02u8,
+    0xC0u8,
+];
+
+// Full-style multi-collection descriptor (Keyboard ID 1 + Consumer ID 2 + Vendor Feature IDs 3 & 4).
+const FULL_DONGLE_DESC: [u8; 59] = [
+    // Keyboard collection (Report ID 1)
+    0x05u8, 0x01u8, // Usage Page (Generic Desktop)
+    0x09u8, 0x06u8, // Usage (Keyboard)
+    0xA1u8, 0x01u8, // Collection (Application)
+    0x85u8, 0x01u8, //   Report ID (1)
+    0x75u8, 0x01u8, //   Report Size (1)
+    0x95u8, 0x08u8, //   Report Count (8)
+    0x81u8, 0x02u8, //   Input
+    0xC0u8,         // End Collection
+    // Consumer collection (Report ID 2)
+    0x05u8, 0x0Cu8, // Usage Page (Consumer)
+    0x09u8, 0x01u8, // Usage (Consumer Control)
+    0xA1u8, 0x01u8, // Collection (Application)
+    0x85u8, 0x02u8, //   Report ID (2)
+    0x95u8, 0x05u8, //   Report Count (5)
+    0x81u8, 0x02u8, //   Input
+    0xC0u8,         // End Collection
+    // Vendor Diagnostic Feature Reports (ID 3: 36 bytes, ID 4: 4 bytes)
+    0x06u8, 0x00u8, 0xFFu8, // Usage Page (Vendor Defined 0xFF00)
+    0x09u8, 0x01u8,         // Usage (0x01)
+    0xA1u8, 0x01u8,         // Collection (Application)
+    0x85u8, 0x03u8,         //   Report ID (3)
+    0x09u8, 0x02u8,         //   Usage (0x02)
+    0x15u8, 0x00u8,         //   Logical Minimum (0)
+    0x26u8, 0xFFu8, 0x00u8, //   Logical Maximum (255)
+    0x75u8, 0x08u8,         //   Report Size (8)
+    0x95u8, 0x24u8,         //   Report Count (36)
+    0xB1u8, 0x02u8,         //   Feature (Data, Var, Abs)
+    0x85u8, 0x04u8,         //   Report ID (4)
+    0x09u8, 0x03u8,         //   Usage (0x03)
+    0x95u8, 0x04u8,         //   Report Count (4)
+    0xB1u8, 0x02u8,         //   Feature (Data, Var, Abs)
+    0xC0u8,                 // End Collection
+];
+
+// Minimal keyboard-only descriptor without Feature Report 3.
+const KEYBOARD_ONLY_DESC: [u8; 15] = [
+    0x05u8, 0x01u8, // Usage Page (Generic Desktop)
+    0x09u8, 0x06u8, // Usage (Keyboard)
+    0xA1u8, 0x01u8, // Collection (Application)
+    0x85u8, 0x01u8, //   Report ID (1)
+    0x75u8, 0x01u8, //   Report Size (1)
+    0x95u8, 0x08u8, //   Report Count (8)
+    0x81u8, 0x02u8, //   Input (Data, Var, Abs)
+    0xC0u8,         // End Collection
+];
+
+// Vendor bootloader collection (Feature Report 5: 32 bytes).
+const BOOT_COLLECTION_DESC: [u8; 23] = [
+    0x06u8, 0x00u8, 0xFFu8,
+    0x09u8, 0x04u8,
+    0xA1u8, 0x01u8,
+    0x85u8, 0x05u8,
+    0x09u8, 0x05u8,
+    0x15u8, 0x00u8,
+    0x26u8, 0xFFu8, 0x00u8,
+    0x75u8, 0x08u8,
+    0x95u8, 0x20u8,
+    0xB1u8, 0x02u8,
+    0xC0u8,
+];
+
+// Vendor per-half diagnostic collection (Feature Report 6: 60 bytes).
+const HALVES_COLLECTION_DESC: [u8; 23] = [
+    0x06u8, 0x00u8, 0xFFu8,
+    0x09u8, 0x06u8,
+    0xA1u8, 0x01u8,
+    0x85u8, 0x06u8,
+    0x09u8, 0x07u8,
+    0x15u8, 0x00u8,
+    0x26u8, 0xFFu8, 0x00u8,
+    0x75u8, 0x08u8,
+    0x95u8, 0x3Cu8,
+    0xB1u8, 0x02u8,
+    0xC0u8,
+];
+
+fn write_u16_le(dst: MutSlice[u8], offset: usize, val: u16) {
+    dst[offset] = (val & 0xFFu16) as u8;
+    dst[offset + 1usize] = ((val >> 8u16) & 0xFFu16) as u8;
+}
+
+fn write_u32_le(dst: MutSlice[u8], offset: usize, val: u32) {
+    for j in 0usize..4usize {
+        dst[offset + j] = (val >> (j as u32 * 8u32)) as u8;
+    }
+}
+
+fn make_sample_halves_payload() -> [u8; 60] {
+    var data = [0u8; 60];
+    data[0usize] = 1u8; // version = 1, reserved bytes 1..4 = 0
+
+    // Left half (offset 4): active telemetry, USB VBUS present, voltage only.
+    write_u32_le((inout data).as_mut_slice(), 4usize + 0usize, 1001u32);
+    write_u32_le((inout data).as_mut_slice(), 4usize + 4usize, 3u32);
+    write_u32_le((inout data).as_mut_slice(), 4usize + 8usize, 1u32);
+    write_u32_le((inout data).as_mut_slice(), 4usize + 12usize, 12u32);
+    write_u32_le((inout data).as_mut_slice(), 4usize + 16usize, 3450u32);
+    write_u16_le((inout data).as_mut_slice(), 4usize + 20usize, 4120u16);
+    data[4usize + 22usize] = 4u8;
+    data[4usize + 23usize] = 0u8;
+    data[4usize + 24usize] = HALF_FLAG_USB_VBUS | HALF_FLAG_HAS_TELEMETRY;
+    data[4usize + 25usize] = HALF_PERCENT_UNKNOWN;
+    write_u16_le((inout data).as_mut_slice(), 4usize + 26usize, 0x0005u16);
+
+    // Right half (offset 32): active telemetry, USB VBUS absent, explicit 0% battery.
+    write_u32_le((inout data).as_mut_slice(), 32usize + 0usize, 2002u32);
+    write_u32_le((inout data).as_mut_slice(), 32usize + 4usize, 4u32);
+    write_u32_le((inout data).as_mut_slice(), 32usize + 8usize, 2u32);
+    write_u32_le((inout data).as_mut_slice(), 32usize + 12usize, 85u32);
+    write_u32_le((inout data).as_mut_slice(), 32usize + 16usize, 60000u32);
+    write_u16_le((inout data).as_mut_slice(), 32usize + 20usize, 3250u16);
+    data[32usize + 22usize] = 8u8;
+    data[32usize + 23usize] = 4u8;
+    data[32usize + 24usize] = HALF_FLAG_HAS_TELEMETRY;
+    data[32usize + 25usize] = 0u8;
+    write_u16_le((inout data).as_mut_slice(), 32usize + 26usize, 0x0000u16);
+
+    return data;
+}
+
+fn make_full_desc_with_boot() -> [u8; 82] {
+    var desc = [0u8; 82];
+    for i in 0usize..28usize { desc[i] = FULL_DONGLE_DESC[i]; }
+    for i in 0usize..23usize { desc[28usize + i] = BOOT_COLLECTION_DESC[i]; }
+    for i in 0usize..31usize { desc[51usize + i] = DONGLE_DIAG_DESC[i]; }
+    return desc;
+}
+
+fn make_full_desc_with_halves_and_boot() -> [u8; 105] {
+    var desc = [0u8; 105];
+    for i in 0usize..28usize { desc[i] = FULL_DONGLE_DESC[i]; }
+    for i in 0usize..23usize { desc[28usize + i] = HALVES_COLLECTION_DESC[i]; }
+    for i in 0usize..23usize { desc[51usize + i] = BOOT_COLLECTION_DESC[i]; }
+    for i in 0usize..31usize { desc[74usize + i] = DONGLE_DIAG_DESC[i]; }
+    return desc;
+}
+
+fn make_sample_payload() -> [u8; 36] {
+    var data = [0u8; 36];
+    data[0usize] = 2u8;                                    // version = 2
+    data[1usize] = 42u8;                                   // channel = 42 (2442 MHz)
+    data[2usize] = STATE_MOUNTED | STATE_READY | STATE_PENDING; // 0x23
+    data[3usize] = 0xFFu8;                                 // trap
+    // counters: [uptime_ms, accepted, duplicates, expired, rejected, radio_errors, usb_overflows, reset_reason]
+    let counters = [
+        0x01020304u32,
+        123456u32,
+        7u32,
+        2u32,
+        19u32,
+        3u32,
+        0xFFFFFFFFu32,
+        0x00100005u32,
+    ];
+    for i in 0usize..8usize {
+        for j in 0usize..4usize {
+            data[4usize + i * 4usize + j] = (counters[i] >> (j as u32 * 8u32)) as u8;
+        }
+    }
+    return data;
+}
+
+struct MockHidDevice {
+    info: DeviceInfo,
+    name: [u8; 64],
+    name_len: usize,
+    desc: [u8; 128],
+    desc_len: usize,
+    feature: [u8; 37],
+    feature_len: usize,
+    stack_feature: [u8; 5],
+    stack_feature_len: usize,
+    halves_feature: [u8; 61],
+    halves_feature_len: usize,
+    feature_calls: usize,
+    halves_calls: usize,
+}
+
+impl MockHidDevice {
+    fn new(info: DeviceInfo, name_slice: Slice[u8], desc_slice: Slice[u8], payload: [u8; 36], stack_used: u32) -> MockHidDevice {
+        var name = [0u8; 64];
+        for i in 0usize..name_slice.len() {
+            name[i] = name_slice[i];
+        }
+        var desc = [0u8; 128];
+        for i in 0usize..desc_slice.len() {
+            desc[i] = desc_slice[i];
+        }
+        var feature = [0u8; 37];
+        feature[0usize] = REPORT_ID_DIAGNOSTIC;
+        for i in 0usize..36usize {
+            feature[1usize + i] = payload[i];
+        }
+        var stack_feature = [0u8; 5];
+        stack_feature[0usize] = REPORT_ID_STACK_USED;
+        for j in 0usize..4usize {
+            stack_feature[1usize + j] = (stack_used >> (j as u32 * 8u32)) as u8;
+        }
+        var halves_feature = [0u8; 61];
+        halves_feature[0usize] = REPORT_ID_HALVES;
+        let sample_halves = make_sample_halves_payload();
+        for i in 0usize..60usize {
+            halves_feature[1usize + i] = sample_halves[i];
+        }
+        return MockHidDevice {
+            info: info,
+            name: name,
+            name_len: name_slice.len(),
+            desc: desc,
+            desc_len: desc_slice.len(),
+            feature: feature,
+            feature_len: 37usize,
+            stack_feature: stack_feature,
+            stack_feature_len: 5usize,
+            halves_feature: halves_feature,
+            halves_feature_len: HALVES_FEATURE_REPORT_LEN,
+            feature_calls: 0usize,
+            halves_calls: 0usize,
+        };
+    }
+
+    pub fn raw_info(inout self) -> Result[DeviceInfo, DiagError] {
+        return Ok(self.info);
+    }
+
+    pub fn raw_name(inout self, dst: MutSlice[u8]) -> Result[usize, DiagError] {
+        let n = if self.name_len < dst.len() { self.name_len } else { dst.len() };
+        for i in 0usize..n {
+            dst[i] = self.name[i];
+        }
+        return Ok(n);
+    }
+
+    pub fn report_descriptor(inout self, dst: MutSlice[u8]) -> Result[usize, DiagError] {
+        let n = if self.desc_len < dst.len() { self.desc_len } else { dst.len() };
+        for i in 0usize..n {
+            dst[i] = self.desc[i];
+        }
+        return Ok(n);
+    }
+
+    pub fn get_feature_report(inout self, buf: MutSlice[u8]) -> Result[usize, DiagError] {
+        self.feature_calls += 1usize;
+        if buf.len() == 37usize {
+            if buf[0usize] != REPORT_ID_DIAGNOSTIC {
+                return Err(DiagError.WrongReportId(REPORT_ID_DIAGNOSTIC, buf[0usize]));
+            }
+            let n = if self.feature_len < buf.len() { self.feature_len } else { buf.len() };
+            for i in 0usize..n {
+                buf[i] = self.feature[i];
+            }
+            return Ok(n);
+        }
+        if buf.len() == 5usize {
+            if buf[0usize] != REPORT_ID_STACK_USED {
+                return Err(DiagError.WrongReportId(REPORT_ID_STACK_USED, buf[0usize]));
+            }
+            let n = if self.stack_feature_len < buf.len() { self.stack_feature_len } else { buf.len() };
+            for i in 0usize..n {
+                buf[i] = self.stack_feature[i];
+            }
+            return Ok(n);
+        }
+        if buf.len() == HALVES_FEATURE_REPORT_LEN {
+            self.halves_calls += 1usize;
+            if buf[0usize] != REPORT_ID_HALVES {
+                return Err(DiagError.WrongReportId(REPORT_ID_HALVES, buf[0usize]));
+            }
+            let n = if self.halves_feature_len < buf.len() { self.halves_feature_len } else { buf.len() };
+            for i in 0usize..n {
+                buf[i] = self.halves_feature[i];
+            }
+            return Ok(n);
+        }
+        return Err(DiagError.ShortFeatureReport(37usize, buf.len()));
+    }
+}
+
+@test
+fn ioctl_numbers_match_linux_hidraw_uapi() can(Panic) {
+    assert(HIDIOCGRDESCSIZE == 0x80044801usize);
+    assert(HIDIOCGRDESC == 0x90044802usize);
+    assert(HIDIOCGRAWINFO == 0x80084803usize);
+    assert(hidiocgrawname(256usize) == 0x81004804usize);
+    assert(hidiocgfeature(37usize) == 0xC0254807usize);
+    assert(hidiocgfeature(5usize) == 0xC0054807usize);
+    assert(hidiocgfeature(33usize) == 0xC0214807usize);
+    assert(hidiocgfeature(61usize) == 0xC03D4807usize);
+    assert(HIDIOCSBOOT == 0xC0214806usize);
+}
+
+@test
+fn bootloader_requires_its_own_collection() {
+    var desc = [0u8; 54];
+    let update: [u8; 23] = [
+        0x06, 0x00, 0xff, 0x09, 0x04, 0xa1, 0x01, 0x85, 0x05, 0x09, 0x05,
+        0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x20, 0xb1, 0x02, 0xc0,
+    ];
+    for i in 0usize..23usize { desc[i] = update[i]; }
+    for i in 0usize..31usize { desc[23usize + i] = DONGLE_DIAG_DESC[i]; }
+    assert(has_boot_feature(desc[..]) && has_diagnostic_feature_report(desc[..]));
+    assert(!has_boot_feature(FULL_DONGLE_DESC[..]) && !has_boot_feature(desc[..8usize]));
+    desc[19] = 31;
+    assert(!has_boot_feature(desc[..]));
+}
+
+@test
+fn path_validation_requires_explicit_hidraw_node() can(Panic) {
+    assert(validate_hidraw_path("/dev/hidraw0"));
+    assert(validate_hidraw_path("/dev/hidraw12"));
+    assert(!validate_hidraw_path(""));
+    assert(!validate_hidraw_path("/dev/hidraw"));
+    assert(!validate_hidraw_path("/dev/hidraw0a"));
+    assert(!validate_hidraw_path("/dev/hidraw-1"));
+    assert(!validate_hidraw_path("hidraw0"));
+    assert(!validate_hidraw_path("/tmp/hidraw0"));
+    assert(!validate_hidraw_path("/dev/hidraw0/../null"));
+}
+
+@test
+fn name_and_descriptor_checks_distinguish_shared_vid_pid() can(Panic) {
+    assert(is_dongle_name("DerpPeripherals Dongle"));
+    assert(is_dongle_name("DerpPeripherals DerpPeripherals Dongle\0\0"));
+    assert(!is_dongle_name("Other Test Device"));
+    assert(!is_dongle_name("DerpPeripherals Dongle 2"));
+    assert(!is_dongle_name(""));
+
+    assert(has_diagnostic_feature_report(DONGLE_DIAG_DESC[..]));
+    assert(has_diagnostic_feature_report(FULL_DONGLE_DESC[..]));
+    assert(!has_diagnostic_feature_report(KEYBOARD_ONLY_DESC[..15usize]));
+    assert(!has_diagnostic_feature_report(OLD_DIAG_ONLY_DESC[..]));
+
+    // Wrong report count (old 32-byte ID 3, or 8 instead of 4 for ID 4) must fail.
+    var bad_count = DONGLE_DIAG_DESC;
+    bad_count[19usize] = 32u8;
+    assert(!has_diagnostic_feature_report(bad_count[..]));
+    var bad_stack_count = DONGLE_DIAG_DESC;
+    bad_stack_count[27usize] = 8u8;
+    assert(!has_diagnostic_feature_report(bad_stack_count[..]));
+
+    // Wrong report ID (4 instead of 3, or 5 instead of 4) must fail.
+    var bad_id = DONGLE_DIAG_DESC;
+    bad_id[8usize] = 4u8;
+    assert(!has_diagnostic_feature_report(bad_id[..]));
+    var bad_stack_id = DONGLE_DIAG_DESC;
+    bad_stack_id[23usize] = 5u8;
+    assert(!has_diagnostic_feature_report(bad_stack_id[..]));
+
+    // Truncated or mutated descriptor must fail safely.
+    for stop in 0usize..31usize { assert(!has_diagnostic_feature_report(DONGLE_DIAG_DESC[..stop])); }
+    for offset in 0usize..31usize {
+        var changed = DONGLE_DIAG_DESC;
+        changed[offset] ^= 0x01u8;
+        assert(!has_diagnostic_feature_report(changed[..]));
+    }
+}
+
+@test
+fn parse_and_format_synthetic_diagnostic_payload() can(Panic, Alloc) {
+    let payload = make_sample_payload();
+    var report = match parse_report(payload[..]) {
+        Ok(r) => r,
+        Err(_) => panic("valid payload must parse"),
+    };
+    report.stack_used = 2048u32;
+    assert(report.version == 2u8);
+    assert(report.channel == 42u8);
+    assert(report.usb_state == 0x23u8);
+    assert(report.fault_reason == 0xFFu8);
+    assert(report.uptime_ms == 0x01020304u32);
+    assert(report.accepted == 123456u32);
+    assert(report.duplicates == 7u32);
+    assert(report.expired == 2u32);
+    assert(report.rejected == 19u32);
+    assert(report.radio_errors == 3u32);
+    assert(report.usb_overflows == 0xFFFFFFFFu32);
+    assert(report.reset_reason == 0x00100005u32);
+    assert(report.stack_used == 2048u32);
+
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    match format_report(report, inout out) {
+        Ok(_) => {},
+        Err(_) => panic("format failed"),
+    }
+    let expected = "version: 2\nchannel: 42 (2442 MHz)\nusb_state: 0x23 (mounted,ready,pending)\nreset_reason: 0x00100005 (pin,software,vbus)\nfault_reason: 0xff (trap)\nuptime_ms: 16909060\naccepted: 123456\nduplicates: 7\nexpired: 2\nrejected: 19\nradio_errors: 3\nusb_overflows: 4294967295\nstack_used: 2048 / 16384 bytes\n";
+    assert(slice_eq(out.as_slice(), expected));
+
+    // Reject unsupported version and wrong lengths.
+    var bad_ver = payload;
+    bad_ver[0usize] = 1u8;
+    assert(match parse_report(bad_ver[..]) { Err(DiagError.UnsupportedVersion(1u8)) => true, _ => false });
+    assert(match parse_report(payload[..31usize]) { Err(DiagError.InvalidPayloadLength(36usize, 31usize)) => true, _ => false });
+
+    // Reject wrong report ID in 37-byte response.
+    var raw = [0u8; 37];
+    raw[0usize] = 1u8;
+    assert(match parse_feature_response(raw[..]) { Err(DiagError.WrongReportId(3u8, 1u8)) => true, _ => false });
+    assert(match parse_feature_response(raw[..36usize]) { Err(DiagError.ShortFeatureReport(37usize, 36usize)) => true, _ => false });
+}
+
+@test
+fn parse_stack_used_validates_id_length_and_range() can(Panic) {
+    // Valid bounds: 0, mid-range LE, and exact 16384-byte limit.
+    let zero = [0u8, 0u8, 0u8, 0u8];
+    assert(match parse_stack_used(zero[..]) { Ok(0u32) => true, _ => false });
+
+    let mid = [0x34u8, 0x12u8, 0x00u8, 0x00u8];
+    assert(match parse_stack_used(mid[..]) { Ok(0x1234u32) => true, _ => false });
+
+    let max_ok = [0x00u8, 0x40u8, 0x00u8, 0x00u8];
+    assert(match parse_stack_used(max_ok[..]) { Ok(v) => v == MAX_STACK_BYTES, _ => false });
+
+    // Out-of-range values (> 16384) must fail.
+    let over_one = [0x01u8, 0x40u8, 0x00u8, 0x00u8];
+    assert(match parse_stack_used(over_one[..]) { Err(DiagError.StackUsedOutOfRange(16385u32)) => true, _ => false });
+
+    let all_ff = [0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8];
+    assert(match parse_stack_used(all_ff[..]) { Err(DiagError.StackUsedOutOfRange(0xFFFFFFFFu32)) => true, _ => false });
+
+    // Wrong payload lengths.
+    assert(match parse_stack_used(mid[..3usize]) { Err(DiagError.InvalidPayloadLength(4usize, 3usize)) => true, _ => false });
+
+    // Feature response wrapper checks ID and length.
+    let ok_feat = [4u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8];
+    assert(match parse_stack_feature_response(ok_feat[..]) { Ok(2048u32) => true, _ => false });
+    assert(match parse_stack_feature_response(ok_feat[..4usize]) { Err(DiagError.ShortFeatureReport(5usize, 4usize)) => true, _ => false });
+
+    let bad_id = [3u8, 0x00u8, 0x08u8, 0x00u8, 0x00u8];
+    assert(match parse_stack_feature_response(bad_id[..]) { Err(DiagError.WrongReportId(4u8, 3u8)) => true, _ => false });
+}
+
+@test
+fn generic_reader_verifies_identity_before_reading_feature_report() can(Panic) {
+    let good_info = DeviceInfo { bustype: BUS_USB, vendor: DONGLE_VID, product: DONGLE_PID };
+    let payload = make_sample_payload();
+
+    // Happy path with Linux usbhid concatenated name reads both Report ID 3 and Report ID 4.
+    var good = MockHidDevice.new(
+        good_info,
+        "DerpPeripherals DerpPeripherals Dongle\0",
+        DONGLE_DIAG_DESC[..],
+        payload,
+        4096u32,
+    );
+    let report = match read_diagnostic(inout good) {
+        Ok(r) => r,
+        Err(_) => panic("expected valid dongle read"),
+    };
+    assert(good.feature_calls == 2usize);
+    assert(report.accepted == 123456u32);
+    assert(report.stack_used == 4096u32);
+
+    // Shared VID/PID 0x1209:0x0001 but different product name must fail without reading reports.
+    var other_name = MockHidDevice.new(good_info, "Some Other Prototype\0", DONGLE_DIAG_DESC[..], payload, 4096u32);
+    assert(match read_diagnostic(inout other_name) { Err(DiagError.WrongProductName) => true, _ => false });
+    assert(other_name.feature_calls == 0usize);
+
+    // Matching name and VID/PID but missing diagnostic descriptor must fail without reading reports.
+    var no_diag = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", KEYBOARD_ONLY_DESC[..15usize], payload, 4096u32);
+    assert(match read_diagnostic(inout no_diag) { Err(DiagError.MissingDiagnosticDescriptor) => true, _ => false });
+    assert(no_diag.feature_calls == 0usize);
+
+    // Legacy Report-3-only descriptor without Report 4 must fail without reading reports.
+    var old_desc = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", OLD_DIAG_ONLY_DESC[..], payload, 4096u32);
+    assert(match read_diagnostic(inout old_desc) { Err(DiagError.MissingDiagnosticDescriptor) => true, _ => false });
+    assert(old_desc.feature_calls == 0usize);
+
+    // Wrong VID/PID must fail without reading reports.
+    var wrong_vid = MockHidDevice.new(
+        DeviceInfo { bustype: BUS_USB, vendor: 0x1209u16, product: 0x0002u16 },
+        "DerpPeripherals Dongle\0",
+        DONGLE_DIAG_DESC[..],
+        payload,
+        4096u32,
+    );
+    assert(match read_diagnostic(inout wrong_vid) { Err(DiagError.WrongVidPid(0x1209u16, 0x0002u16)) => true, _ => false });
+    assert(wrong_vid.feature_calls == 0usize);
+
+    // Non-USB bus must fail without reading reports.
+    var wrong_bus = MockHidDevice.new(
+        DeviceInfo { bustype: 0x05u32, vendor: DONGLE_VID, product: DONGLE_PID },
+        "DerpPeripherals Dongle\0",
+        DONGLE_DIAG_DESC[..],
+        payload,
+        4096u32,
+    );
+    assert(match read_diagnostic(inout wrong_bus) { Err(DiagError.WrongBus(0x05u32)) => true, _ => false });
+    assert(wrong_bus.feature_calls == 0usize);
+
+    // Short feature response on Report 3 must fail without issuing Report 4.
+    var short_resp = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", FULL_DONGLE_DESC[..], payload, 4096u32);
+    short_resp.feature_len = 16usize;
+    assert(match read_diagnostic(inout short_resp) { Err(DiagError.ShortFeatureReport(37usize, 16usize)) => true, _ => false });
+    assert(short_resp.feature_calls == 1usize);
+
+    // Short feature response on Report 4 must fail after Report 3.
+    var short_stack = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", FULL_DONGLE_DESC[..], payload, 4096u32);
+    short_stack.stack_feature_len = 3usize;
+    assert(match read_diagnostic(inout short_stack) { Err(DiagError.ShortFeatureReport(5usize, 3usize)) => true, _ => false });
+    assert(short_stack.feature_calls == 2usize);
+
+    // Wrong Report ID returned in Report 4 response must fail.
+    var bad_stack_id = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", FULL_DONGLE_DESC[..], payload, 4096u32);
+    bad_stack_id.stack_feature[0usize] = 3u8;
+    assert(match read_diagnostic(inout bad_stack_id) { Err(DiagError.WrongReportId(4u8, 3u8)) => true, _ => false });
+    assert(bad_stack_id.feature_calls == 2usize);
+
+    // Out-of-range stack_used value returned in Report 4 must fail.
+    var bad_stack_range = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", FULL_DONGLE_DESC[..], payload, 16385u32);
+    assert(match read_diagnostic(inout bad_stack_range) { Err(DiagError.StackUsedOutOfRange(16385u32)) => true, _ => false });
+    assert(bad_stack_range.feature_calls == 2usize);
+}
+
+@test
+fn format_zero_state_and_fault_variants() can(Panic, Alloc) {
+    var payload = [0u8; 36];
+    payload[0usize] = 2u8;
+    payload[1usize] = 8u8;
+    payload[2usize] = 0u8;
+    payload[3usize] = 0u8;
+    let r0 = match parse_report(payload[..]) { Ok(r) => r, Err(_) => panic("parse") };
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    match format_report(r0, inout out) { Ok(_) => {}, Err(_) => panic("fmt") }
+    let exp0 = "version: 2\nchannel: 8 (2408 MHz)\nusb_state: 0x00 (none)\nreset_reason: 0x00000000 (none)\nfault_reason: 0x00 (none)\nuptime_ms: 0\naccepted: 0\nduplicates: 0\nexpired: 0\nrejected: 0\nradio_errors: 0\nusb_overflows: 0\nstack_used: 0 / 16384 bytes\n";
+    assert(slice_eq(out.as_slice(), exp0));
+
+    payload[2usize] = 0x89u8;
+    payload[32usize] = 0x0au8;
+    payload[35usize] = 0x80u8;
+    payload[3usize] = 0xFEu8;
+    let r1 = match parse_report(payload[..]) { Ok(r) => r, Err(_) => panic("parse") };
+    var out1 = StrBuf.new();
+    defer (move out1).dispose();
+    match format_report(r1, inout out1) { Ok(_) => {}, Err(_) => panic("fmt") }
+    let exp1 = "version: 2\nchannel: 8 (2408 MHz)\nusb_state: 0x89 (mounted,suspended,wake_allowed)\nreset_reason: 0x8000000a (watchdog,lockup,unknown)\nfault_reason: 0xfe (firmware_exit)\nuptime_ms: 0\naccepted: 0\nduplicates: 0\nexpired: 0\nrejected: 0\nradio_errors: 0\nusb_overflows: 0\nstack_used: 0 / 16384 bytes\n";
+    assert(slice_eq(out1.as_slice(), exp1));
+}
+
+@test
+fn halves_descriptor_detection_preserves_legacy_and_boot() can(Panic) {
+    // Legacy descriptors (IDs 3/4 only, or IDs 5 + 3/4) must not advertise Report 6.
+    assert(!has_halves_feature(DONGLE_DIAG_DESC[..]));
+    assert(!has_halves_feature(FULL_DONGLE_DESC[..]));
+    assert(!has_halves_feature(KEYBOARD_ONLY_DESC[..]));
+
+    let with_boot = make_full_desc_with_boot();
+    assert(has_diagnostic_feature_report(with_boot[..]));
+    assert(has_boot_feature(with_boot[..]));
+    assert(!has_halves_feature(with_boot[..]));
+
+    // New firmware descriptor: [Keyboard][Consumer][ID 6][ID 5][ID 3/4].
+    let with_halves_and_boot = make_full_desc_with_halves_and_boot();
+    assert(has_diagnostic_feature_report(with_halves_and_boot[..]));
+    assert(has_boot_feature(with_halves_and_boot[..]));
+    assert(has_halves_feature(with_halves_and_boot[..]));
+
+    // Descriptor with [ID 6][ID 3/4] without boot collection 5.
+    var halves_no_boot = [0u8; 54];
+    for i in 0usize..23usize { halves_no_boot[i] = HALVES_COLLECTION_DESC[i]; }
+    for i in 0usize..31usize { halves_no_boot[23usize + i] = DONGLE_DIAG_DESC[i]; }
+    assert(has_diagnostic_feature_report(halves_no_boot[..]));
+    assert(!has_boot_feature(halves_no_boot[..]));
+    assert(has_halves_feature(halves_no_boot[..]));
+
+    // Mutating any byte in collection 6 must disable halves detection without breaking boot or 3/4.
+    for offset in 0usize..23usize {
+        var mutated = with_halves_and_boot;
+        mutated[28usize + offset] ^= 0x01u8;
+        assert(!has_halves_feature(mutated[..]));
+        assert(has_boot_feature(mutated[..]));
+        assert(has_diagnostic_feature_report(mutated[..]));
+    }
+
+    // Bootloader identify(require_boot=true) still succeeds on [6][5][3/4] and rejects [6][3/4].
+    let good_info = DeviceInfo { bustype: BUS_USB, vendor: DONGLE_VID, product: DONGLE_PID };
+    let payload = make_sample_payload();
+    var dev_new = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", with_halves_and_boot[..], payload, 1024u32);
+    assert(match identify(inout dev_new, true) { Ok(_) => true, Err(_) => false });
+    var dev_no_boot = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", halves_no_boot[..], payload, 1024u32);
+    assert(match identify(inout dev_no_boot, true) { Err(DiagError.MissingDiagnosticDescriptor) => true, _ => false });
+}
+
+@test
+fn parse_and_format_halves_report_active_and_unknown_states() can(Panic, Alloc) {
+    let payload = make_sample_payload();
+    var report = match parse_report(payload[..]) {
+        Ok(r) => r,
+        Err(_) => panic("valid report 3"),
+    };
+    report.stack_used = 2048u32;
+
+    let halves_payload = make_sample_halves_payload();
+    let halves = match parse_halves_report(halves_payload[..]) {
+        Ok(h) => h,
+        Err(_) => panic("valid report 6"),
+    };
+    assert(halves.version == 1u8);
+    assert(halves.left.accepted == 1001u32);
+    assert(halves.left.duplicates == 3u32);
+    assert(halves.left.expired == 1u32);
+    assert(halves.left.last_state_age_ms == 12u32);
+    assert(halves.left.sample_age_ms == 3450u32);
+    assert(halves.left.battery_mv == 4120u16);
+    assert(halves.left.half_tx_dbm == 4u8);
+    assert(halves.left.reply_dbm == 0u8);
+    assert(halves.left.flags == (HALF_FLAG_USB_VBUS | HALF_FLAG_HAS_TELEMETRY));
+    assert(halves.left.estimated_percent == HALF_PERCENT_UNKNOWN);
+    assert(halves.left.reset_flags == 0x0005u16);
+
+    assert(halves.right.accepted == 2002u32);
+    assert(halves.right.duplicates == 4u32);
+    assert(halves.right.expired == 2u32);
+    assert(halves.right.last_state_age_ms == 85u32);
+    assert(halves.right.sample_age_ms == 60000u32);
+    assert(halves.right.battery_mv == 3250u16);
+    assert(halves.right.half_tx_dbm == 8u8);
+    assert(halves.right.reply_dbm == 4u8);
+    assert(halves.right.flags == HALF_FLAG_HAS_TELEMETRY);
+    assert(halves.right.estimated_percent == 0u8);
+    assert(halves.right.reset_flags == 0x0000u16);
+
+    report.halves = Some(halves);
+    var out = StrBuf.new();
+    defer (move out).dispose();
+    match format_report(report, inout out) { Ok(_) => {}, Err(_) => panic("fmt") }
+
+    let expected = "version: 2\nchannel: 42 (2442 MHz)\nusb_state: 0x23 (mounted,ready,pending)\nreset_reason: 0x00100005 (pin,software,vbus)\nfault_reason: 0xff (trap)\nuptime_ms: 16909060\naccepted: 123456\nduplicates: 7\nexpired: 2\nrejected: 19\nradio_errors: 3\nusb_overflows: 4294967295\nstack_used: 2048 / 16384 bytes\nhalves_version: 1\nleft_half:\n  telemetry: present\n  accepted: 1001\n  duplicates: 3\n  expired: 1\n  last_state_age: 12 ms\n  sample_age: 3450 ms\n  battery: 4120 mV\n  estimated_percent: unknown\n  usb_vbus: present\n  half_tx_power: 4 dBm\n  reply_power: 0 dBm\n  flags: 0x03\n  reset_flags: 0x0005 (pin,software)\nright_half:\n  telemetry: present\n  accepted: 2002\n  duplicates: 4\n  expired: 2\n  last_state_age: 85 ms\n  sample_age: 60000 ms\n  battery: 3250 mV\n  estimated_percent: 0%\n  usb_vbus: absent\n  half_tx_power: 8 dBm\n  reply_power: 4 dBm\n  flags: 0x02\n  reset_flags: 0x0000 (none)\n";
+    assert(slice_eq(out.as_slice(), expected));
+
+    // Old board (packets seen, no half telemetry) on left + no link yet (all unknown) on right.
+    var unknown_data = [0u8; 60];
+    unknown_data[0usize] = 1u8;
+    // Left: old board without telemetry, but state packets received and reply power 4 dBm.
+    write_u32_le((inout unknown_data).as_mut_slice(), 4usize + 0usize, 50u32);
+    write_u32_le((inout unknown_data).as_mut_slice(), 4usize + 12usize, 15u32);
+    write_u32_le((inout unknown_data).as_mut_slice(), 4usize + 16usize, HALF_AGE_UNKNOWN);
+    write_u16_le((inout unknown_data).as_mut_slice(), 4usize + 20usize, HALF_BATTERY_UNKNOWN);
+    unknown_data[4usize + 22usize] = HALF_TX_DBM_UNKNOWN;
+    unknown_data[4usize + 23usize] = 4u8;
+    unknown_data[4usize + 24usize] = 0u8; // no telemetry flag
+    unknown_data[4usize + 25usize] = 0u8; // must still render as unknown, not 0%
+    // Right: telemetry bit set, but battery/percent/tx/sample_age explicitly unknown.
+    write_u32_le((inout unknown_data).as_mut_slice(), 32usize + 12usize, HALF_AGE_UNKNOWN);
+    write_u32_le((inout unknown_data).as_mut_slice(), 32usize + 16usize, HALF_AGE_UNKNOWN);
+    write_u16_le((inout unknown_data).as_mut_slice(), 32usize + 20usize, HALF_BATTERY_UNKNOWN);
+    unknown_data[32usize + 22usize] = HALF_TX_DBM_UNKNOWN;
+    unknown_data[32usize + 23usize] = 8u8;
+    unknown_data[32usize + 24usize] = HALF_FLAG_HAS_TELEMETRY;
+    unknown_data[32usize + 25usize] = HALF_PERCENT_UNKNOWN;
+    write_u16_le((inout unknown_data).as_mut_slice(), 32usize + 26usize, 0x0012u16);
+
+    let unknown_halves = match parse_halves_report(unknown_data[..]) {
+        Ok(h) => h,
+        Err(_) => panic("valid unknown halves"),
+    };
+    var base = [0u8; 36];
+    base[0usize] = 2u8;
+    base[1usize] = 8u8;
+    var r_unk = match parse_report(base[..]) { Ok(r) => r, Err(_) => panic("parse") };
+    r_unk.halves = Some(unknown_halves);
+
+    var out_unk = StrBuf.new();
+    defer (move out_unk).dispose();
+    match format_report(r_unk, inout out_unk) { Ok(_) => {}, Err(_) => panic("fmt") }
+    let exp_unk = "version: 2\nchannel: 8 (2408 MHz)\nusb_state: 0x00 (none)\nreset_reason: 0x00000000 (none)\nfault_reason: 0x00 (none)\nuptime_ms: 0\naccepted: 0\nduplicates: 0\nexpired: 0\nrejected: 0\nradio_errors: 0\nusb_overflows: 0\nstack_used: 0 / 16384 bytes\nhalves_version: 1\nleft_half:\n  telemetry: none\n  accepted: 50\n  duplicates: 0\n  expired: 0\n  last_state_age: 15 ms\n  sample_age: unknown\n  battery: unknown\n  estimated_percent: unknown\n  usb_vbus: unknown\n  half_tx_power: unknown\n  reply_power: 4 dBm\n  flags: 0x00\n  reset_flags: unknown\nright_half:\n  telemetry: present\n  accepted: 0\n  duplicates: 0\n  expired: 0\n  last_state_age: unknown\n  sample_age: unknown\n  battery: unknown\n  estimated_percent: unknown\n  usb_vbus: absent\n  half_tx_power: unknown\n  reply_power: 8 dBm\n  flags: 0x02\n  reset_flags: 0x0012 (watchdog,unknown)\n";
+    assert(slice_eq(out_unk.as_slice(), exp_unk));
+}
+
+@test
+fn parse_halves_rejects_malformed_responses() can(Panic) {
+    let good = make_sample_halves_payload();
+
+    // Wrong payload length.
+    assert(match parse_halves_report(good[..59usize]) {
+        Err(DiagError.InvalidPayloadLength(HALVES_REPORT_DATA_LEN, 59usize)) => true,
+        _ => false,
+    });
+
+    // Unsupported version.
+    var bad_ver = good;
+    bad_ver[0usize] = 2u8;
+    assert(match parse_halves_report(bad_ver[..]) { Err(DiagError.UnsupportedVersion(2u8)) => true, _ => false });
+
+    // Non-zero reserved header bytes.
+    for hdr_idx in 1usize..4usize {
+        var bad_hdr = good;
+        bad_hdr[hdr_idx] = 1u8;
+        assert(match parse_halves_report(bad_hdr[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+    }
+
+    for flags in [1u8, 4u8, 255u8] {
+        var bad_flags = good;
+        bad_flags[4usize + 24usize] = flags;
+        assert(match parse_halves_report(bad_flags[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+    }
+
+    // Invalid half_tx_dbm (not 0/4/8/255).
+    var bad_left_tx = good;
+    bad_left_tx[4usize + 22usize] = 2u8;
+    assert(match parse_halves_report(bad_left_tx[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    var bad_right_tx = good;
+    bad_right_tx[32usize + 22usize] = 254u8;
+    assert(match parse_halves_report(bad_right_tx[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    // Invalid reply_dbm (not 0/4/8, including 255).
+    var bad_reply = good;
+    bad_reply[4usize + 23usize] = 255u8;
+    assert(match parse_halves_report(bad_reply[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    var bad_reply_right = good;
+    bad_reply_right[32usize + 23usize] = 6u8;
+    assert(match parse_halves_report(bad_reply_right[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    // Invalid estimated_percent (101..254).
+    var bad_pct_101 = good;
+    bad_pct_101[4usize + 25usize] = 101u8;
+    assert(match parse_halves_report(bad_pct_101[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    var bad_pct_254 = good;
+    bad_pct_254[32usize + 25usize] = 254u8;
+    assert(match parse_halves_report(bad_pct_254[..]) { Err(DiagError.InvalidHalvesReport) => true, _ => false });
+
+    // Wrapper length and report ID checks.
+    var raw = [0u8; 61];
+    raw[0usize] = REPORT_ID_HALVES;
+    for i in 0usize..60usize { raw[1usize + i] = good[i]; }
+    assert(match parse_halves_feature_response(raw[..]) { Ok(_) => true, Err(_) => false });
+    assert(match parse_halves_feature_response(raw[..60usize]) {
+        Err(DiagError.ShortFeatureReport(HALVES_FEATURE_REPORT_LEN, 60usize)) => true,
+        _ => false,
+    });
+    raw[0usize] = 5u8;
+    assert(match parse_halves_feature_response(raw[..]) {
+        Err(DiagError.WrongReportId(REPORT_ID_HALVES, 5u8)) => true,
+        _ => false,
+    });
+}
+
+@test
+fn generic_reader_handles_optional_halves_feature_report() can(Panic) {
+    let good_info = DeviceInfo { bustype: BUS_USB, vendor: DONGLE_VID, product: DONGLE_PID };
+    let payload = make_sample_payload();
+
+    // Legacy device with ID 5 + ID 3/4 (no ID 6): must NOT call GET_REPORT 6.
+    let desc_boot_only = make_full_desc_with_boot();
+    var legacy_dev = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", desc_boot_only[..], payload, 2048u32);
+    let legacy_report = match read_diagnostic(inout legacy_dev) {
+        Ok(r) => r,
+        Err(_) => panic("legacy device with boot collection must succeed"),
+    };
+    assert(legacy_dev.feature_calls == 2usize);
+    assert(legacy_dev.halves_calls == 0usize);
+    assert(match legacy_report.halves { None => true, Some(_) => false });
+
+    // New device with ID 6 + ID 5 + ID 3/4: reads ID 3, ID 4, and ID 6.
+    let desc_new = make_full_desc_with_halves_and_boot();
+    var new_dev = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", desc_new[..], payload, 3072u32);
+    let new_report = match read_diagnostic(inout new_dev) {
+        Ok(r) => r,
+        Err(_) => panic("new device with halves collection must succeed"),
+    };
+    assert(new_dev.feature_calls == 3usize);
+    assert(new_dev.halves_calls == 1usize);
+    assert(new_report.stack_used == 3072u32);
+    match new_report.halves {
+        Some(h) => {
+            assert(h.left.accepted == 1001u32);
+            assert(h.left.battery_mv == 4120u16);
+            assert(h.right.accepted == 2002u32);
+            assert(h.right.estimated_percent == 0u8);
+        },
+        None => panic("expected halves report"),
+    }
+
+    // Short Report 6 response fails after ID 3 and ID 4.
+    var short_halves = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", desc_new[..], payload, 3072u32);
+    short_halves.halves_feature_len = 60usize;
+    assert(match read_diagnostic(inout short_halves) {
+        Err(DiagError.ShortFeatureReport(HALVES_FEATURE_REPORT_LEN, 60usize)) => true,
+        _ => false,
+    });
+    assert(short_halves.feature_calls == 3usize);
+    assert(short_halves.halves_calls == 1usize);
+
+    // Wrong Report ID returned in Report 6 response fails.
+    var bad_id = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", desc_new[..], payload, 3072u32);
+    bad_id.halves_feature[0usize] = 4u8;
+    assert(match read_diagnostic(inout bad_id) {
+        Err(DiagError.WrongReportId(REPORT_ID_HALVES, 4u8)) => true,
+        _ => false,
+    });
+
+    // Malformed Report 6 payload (invalid estimated_percent) fails.
+    var bad_payload = MockHidDevice.new(good_info, "DerpPeripherals Dongle\0", desc_new[..], payload, 3072u32);
+    bad_payload.halves_feature[1usize + 32usize + 25usize] = 150u8;
+    assert(match read_diagnostic(inout bad_payload) {
+        Err(DiagError.InvalidHalvesReport) => true,
+        _ => false,
+    });
+}

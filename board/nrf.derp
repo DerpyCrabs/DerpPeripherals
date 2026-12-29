@@ -1,0 +1,109 @@
+// From nRF52840.svd. Regenerate with bun tools/device.ts <svd>.
+
+pub const CLOCK_TASKS_HFCLKSTART: usize = 0x40000000usize;
+pub const CLOCK_TASKS_HFCLKSTOP: usize = 0x40000004usize;
+pub const CLOCK_TASKS_LFCLKSTART: usize = 0x40000008usize;
+pub const CLOCK_TASKS_LFCLKSTOP: usize = 0x4000000cusize;
+pub const CLOCK_EVENTS_HFCLKSTARTED: usize = 0x40000100usize;
+pub const CLOCK_EVENTS_LFCLKSTARTED: usize = 0x40000104usize;
+pub const CLOCK_INTENSET: usize = 0x40000304usize;
+pub const CLOCK_INTENCLR: usize = 0x40000308usize;
+pub const CLOCK_HFCLKSTAT: usize = 0x4000040cusize;
+pub const CLOCK_LFCLKSTAT: usize = 0x40000418usize;
+pub const CLOCK_LFCLKSRC: usize = 0x40000518usize;
+
+pub const POWER_TASKS_LOWPWR: usize = 0x4000007cusize;
+pub const POWER_RESETREAS: usize = 0x40000400usize;
+pub const POWER_USBREGSTATUS: usize = 0x40000438usize;
+pub const POWER_SYSTEMOFF: usize = 0x40000500usize;
+pub const POWER_GPREGRET: usize = 0x4000051cusize;
+pub const POWER_DCDCEN: usize = 0x40000578usize;
+
+pub const P0_OUTSET: usize = 0x50000508usize;
+pub const P0_OUTCLR: usize = 0x5000050cusize;
+pub const P0_IN: usize = 0x50000510usize;
+pub const P0_LATCH: usize = 0x50000520usize;
+pub const P0_DETECTMODE: usize = 0x50000524usize;
+pub const P0_PIN_CNF: usize = 0x50000700usize;
+
+pub const P1_OUTSET: usize = 0x50000808usize;
+pub const P1_OUTCLR: usize = 0x5000080cusize;
+pub const P1_IN: usize = 0x50000810usize;
+pub const P1_LATCH: usize = 0x50000820usize;
+pub const P1_DETECTMODE: usize = 0x50000824usize;
+pub const P1_PIN_CNF: usize = 0x50000a00usize;
+
+pub const GPIOTE_EVENTS_PORT: usize = 0x4000617cusize;
+pub const GPIOTE_INTENSET: usize = 0x40006304usize;
+pub const GPIOTE_INTENCLR: usize = 0x40006308usize;
+
+pub const SAADC_TASKS_START: usize = 0x40007000usize;
+pub const SAADC_TASKS_SAMPLE: usize = 0x40007004usize;
+pub const SAADC_TASKS_STOP: usize = 0x40007008usize;
+pub const SAADC_EVENTS_STARTED: usize = 0x40007100usize;
+pub const SAADC_EVENTS_END: usize = 0x40007104usize;
+pub const SAADC_EVENTS_STOPPED: usize = 0x40007114usize;
+pub const SAADC_INTENCLR: usize = 0x40007308usize;
+pub const SAADC_ENABLE: usize = 0x40007500usize;
+pub const SAADC_CH_PSELP: usize = 0x40007510usize;
+pub const SAADC_CH_PSELN: usize = 0x40007514usize;
+pub const SAADC_CH_CONFIG: usize = 0x40007518usize;
+pub const SAADC_RESOLUTION: usize = 0x400075f0usize;
+pub const SAADC_OVERSAMPLE: usize = 0x400075f4usize;
+pub const SAADC_SAMPLERATE: usize = 0x400075f8usize;
+pub const SAADC_RESULT_PTR: usize = 0x4000762cusize;
+pub const SAADC_RESULT_MAXCNT: usize = 0x40007630usize;
+pub const SAADC_RESULT_AMOUNT: usize = 0x40007634usize;
+
+pub const RTC1_TASKS_START: usize = 0x40011000usize;
+pub const RTC1_TASKS_STOP: usize = 0x40011004usize;
+pub const RTC1_TASKS_CLEAR: usize = 0x40011008usize;
+pub const RTC1_EVENTS_COMPARE: usize = 0x40011140usize;
+pub const RTC1_EVENTS_OVRFLW: usize = 0x40011104usize;
+pub const RTC1_INTENSET: usize = 0x40011304usize;
+pub const RTC1_INTENCLR: usize = 0x40011308usize;
+pub const RTC1_EVTEN: usize = 0x40011340usize;
+pub const RTC1_COUNTER: usize = 0x40011504usize;
+pub const RTC1_PRESCALER: usize = 0x40011508usize;
+pub const RTC1_CC: usize = 0x40011540usize;
+
+pub const RNG_TASKS_START: usize = 0x4000d000usize;
+pub const RNG_TASKS_STOP: usize = 0x4000d004usize;
+pub const RNG_EVENTS_VALRDY: usize = 0x4000d100usize;
+pub const RNG_SHORTS: usize = 0x4000d200usize;
+pub const RNG_INTENSET: usize = 0x4000d304usize;
+pub const RNG_CONFIG: usize = 0x4000d504usize;
+pub const RNG_VALUE: usize = 0x4000d508usize;
+
+pub const QSPI_ENABLE: usize = 0x40029500usize;
+
+pub const RADIO_TASKS_TXEN: usize = 0x40001000usize;
+pub const RADIO_TASKS_RXEN: usize = 0x40001004usize;
+pub const RADIO_TASKS_DISABLE: usize = 0x40001010usize;
+pub const RADIO_TASKS_RSSISTART: usize = 0x40001014usize;
+pub const RADIO_TASKS_RSSISTOP: usize = 0x40001018usize;
+pub const RADIO_EVENTS_END: usize = 0x4000110cusize;
+pub const RADIO_EVENTS_DISABLED: usize = 0x40001110usize;
+pub const RADIO_EVENTS_RSSIEND: usize = 0x4000111cusize;
+pub const RADIO_SHORTS: usize = 0x40001200usize;
+pub const RADIO_INTENSET: usize = 0x40001304usize;
+pub const RADIO_INTENCLR: usize = 0x40001308usize;
+pub const RADIO_CRCSTATUS: usize = 0x40001400usize;
+pub const RADIO_PACKETPTR: usize = 0x40001504usize;
+pub const RADIO_FREQUENCY: usize = 0x40001508usize;
+pub const RADIO_TXPOWER: usize = 0x4000150cusize;
+pub const RADIO_MODE: usize = 0x40001510usize;
+pub const RADIO_PCNF0: usize = 0x40001514usize;
+pub const RADIO_PCNF1: usize = 0x40001518usize;
+pub const RADIO_BASE0: usize = 0x4000151cusize;
+pub const RADIO_BASE1: usize = 0x40001520usize;
+pub const RADIO_PREFIX0: usize = 0x40001524usize;
+pub const RADIO_TXADDRESS: usize = 0x4000152cusize;
+pub const RADIO_RXADDRESSES: usize = 0x40001530usize;
+pub const RADIO_CRCCNF: usize = 0x40001534usize;
+pub const RADIO_CRCPOLY: usize = 0x40001538usize;
+pub const RADIO_CRCINIT: usize = 0x4000153cusize;
+pub const RADIO_RSSISAMPLE: usize = 0x40001548usize;
+pub const RADIO_STATE: usize = 0x40001550usize;
+pub const RADIO_MODECNF0: usize = 0x40001650usize;
+pub const RADIO_POWER: usize = 0x40001ffcusize;

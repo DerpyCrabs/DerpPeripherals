@@ -1,0 +1,13 @@
+.local/
+target/
+build/
+*.o
+*.uf2
+*.elf
+*.map
+*.bin
+*.trace
+*.hex
+*.pyc
+__pycache__/
+node_modules/

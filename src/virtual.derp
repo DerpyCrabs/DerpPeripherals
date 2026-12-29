@@ -1,0 +1,82 @@
+import std.core.test_time.{VirtualTime};
+import std.core.registration.{Target};
+import std.core.time.{Instant, Duration, WallTime};
+import matrix.{side_of};
+
+pub const SLOTS: usize = 68usize;
+
+// A failed timer must stop the simulation, including when a callback cannot
+// propagate a result. Keep the first cause until the simulation is replaced.
+pub enum Fault { Range, Schedule, Clock, Target, Stalled, Motion }
+
+@not_send
+pub struct Clock {
+    driver: VirtualTime[SLOTS],
+    targets: [Target; SLOTS],
+    pub now: u64,
+    pub events: u64,
+    pub fault: Option[Fault],
+}
+
+impl Clock {
+    pub fn new() -> Clock can(Panic) {
+        let epoch = WallTime.from_unix(0, 0) ?? panic("invalid epoch");
+        let first = Target.fresh(0) ?? panic("no timer IDs");
+        var ids = [first; SLOTS];
+        for i in 1usize..SLOTS { ids[i] = Target.fresh(i) ?? panic("no timer IDs"); }
+        return Clock {
+            driver: VirtualTime::[SLOTS].new(Instant.at_ns(0), epoch),
+            targets: ids, now: 0, events: 0, fault: None,
+        };
+    }
+
+    pub fn fail(inout self, cause: Fault) {
+        if self.fault == None { self.fault = Some(cause); }
+    }
+
+    pub fn arm(inout self, slot: usize, delay: u64) {
+        if slot >= SLOTS { self.fail(Fault.Target); return; }
+        if let Some(d) = Duration.from_us(delay) {
+            if !self.driver.schedule(self.targets[slot], d) { self.fail(Fault.Schedule); }
+        } else { self.fail(Fault.Range); }
+    }
+
+    pub fn cancel(inout self, slot: usize) {
+        if slot >= SLOTS { self.fail(Fault.Target); return; }
+        let _ = self.driver.cancel(self.targets[slot]);
+    }
+
+    pub fn step(inout self, until: u64) -> Option[usize] {
+        if self.fault != None { return None; }
+        if until > u64.MAX / 1000u64 || until < self.now { self.fail(Fault.Range); return None; }
+        let limit = Instant.at_ns(until * 1000u64);
+        let event = try self.driver.advance_to(limit) else |e| { self.fail(Fault.Clock); return None; };
+        let at = try self.driver.clock().instant() else |e| { self.fail(Fault.Clock); return None; };
+        self.now = at.as_ns() / 1000u64;
+        let id = try event;
+        self.events += 1u64;
+        for i in 0usize..SLOTS {
+            if self.targets[i].id() == id { return Some(i); }
+        }
+        self.fail(Fault.Target);
+        return None;
+    }
+}
+
+// Encode actual electrical contacts independently from the scanner. On the
+// right, the outermost key uses D1 and the innermost uses D6.
+pub struct Pins { pub columns: [u8; 6] = [0u8; 6] }
+
+impl Pins {
+    pub fn new() -> Pins { return Pins { ..default }; }
+    pub fn set(inout self, pos: usize, down: bool) -> bool {
+        if pos >= 42 { return false; }
+        let row = pos / 12usize;
+        let col = if row < 3 { pos % 12usize } else { pos - 33usize };
+        let pin = if side_of(pos) == 0 { col } else { 11usize - col };
+        let bit = 1u8 << (row as u32);
+        let old = self.columns[pin];
+        if down { self.columns[pin] |= bit; } else { self.columns[pin] &= ~bit; }
+        return old != self.columns[pin];
+    }
+}

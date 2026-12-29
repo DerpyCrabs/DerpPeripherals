@@ -1,0 +1,214 @@
+import std.core.effect.{SeededRng};
+import std.core.text.{parse_u64};
+import std.linux.args.{arg_eq, arg_to_strbuf, count};
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{println, eprintln, File, O_CREAT, O_EXCL, O_WRONLY, read_regular};
+import scenario.{replay, recover, seed_of};
+import simulation.{Simulation};
+import benchmark.{benchmark};
+import chord_stress.{stress};
+import energy.{Profile};
+import workloads.{energy_report};
+import calibration.{describe, load_profile, MAX_NA, explain};
+import recording.{header, inspect, MAX_RECORD};
+import timeline.{is_input, inspect_input, play_input};
+
+fn usage() -> i32 can(Block) {
+    eprintln("usage: peripherals simulator [--reserved] [--seed N] [--profile FILE] [--fuzz 1..65536] [--record FILE]");
+    eprintln("       peripherals replay FILE");
+    eprintln("       peripherals benchmark [--reserved] [--seed N] [--profile FILE]");
+    eprintln("       peripherals stress [--seed N]");
+    eprintln("       peripherals energy [--seed N] [--profile FILE] [--mah CAPACITY] [--board-na LEAKAGE]");
+    return 2;
+}
+
+fn number(i: usize) -> Option[u64] can(Alloc) {
+    let value = try arg_to_strbuf(i) else |err| return None;
+    defer (move value).dispose();
+    return parse_u64(value.as_slice());
+}
+
+fn run_trace(raw: Slice[u8], profile: Profile, reserved: bool) -> i32 can(Alloc, Block, Panic) {
+    let seed = seed_of(raw);
+    var s = Simulation.new(seed);
+    s.profile = profile;
+    s.reserved = reserved;
+    let ok: bool = replay(inout s, raw) && recover(inout s);
+    return report(s, seed, ok);
+}
+
+fn report(s: Simulation, seed: u64, ok: bool) -> i32 can(Alloc, Block) {
+    let profile = s.profile;
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    line.append("# model");
+    if s.reserved { line.append(" airtime=reserved"); }
+    if !describe(profile, inout line, false) { return 1; }
+    line.append("\n");
+    try fmt_into(inout line, "seed={} time_us={} events={} hid={} frames={} accepted={} duplicates={} expired={}\n",
+        seed, s.clock.now, s.clock.events, s.host.count, s.air.frames, s.past_accepted + s.hub.accepted as u64,
+        s.past_duplicates + s.hub.duplicates as u64, s.past_expired + s.hub.expired as u64) else |e| return 1i32;
+    try fmt_into(inout line, "collisions={} lost={} overflow={} rejected={} mouse_rx={} mouse_tx={} max_mouse_gap_us={}\n",
+        s.air.collisions, s.air.lost, s.air.overflow, s.past_rejected + s.hub.rejected as u64,
+        s.mouse_delivered, s.mouse_sent, s.mouse_max_gap) else |e| return 1i32;
+    try fmt_into(inout line, "mouse_recovered={} mouse_skipped={} mouse_pending={} dx={} dy={}\n",
+        s.tracker.recovered, s.tracker.skipped, s.mouse_sent - s.tracker.last as u64,
+        s.tracker.position.x, s.tracker.position.y) else |e| return 1i32;
+    if s.mouse_sent != 0 {
+        let m = s.mouse_usb;
+        try fmt_into(inout line, "mouse_usb={} merged={} split={} max_gap_us={} max_age_us={} dx={} dy={}\n",
+            m.reports, m.merged, m.split, m.max_gap, m.max_age, m.position.x, m.position.y) else |e| return 1i32;
+    }
+    for side in 0usize..2usize {
+        let half = s.halves[side];
+        let m = half.meter;
+        try fmt_into(inout line, "side={} wakeups={} attempts={} retries={} dropped={} estimated_uA=",
+            side as u64, m.wakeups, m.attempts, m.retries, s.past_drops[side] + half.tx.dropped as u64) else |e| return 1i32;
+        try line.push_f64_fixed(m.average_ua(s.profile), 3) else |e| return 1i32;
+        line.append("\n");
+    }
+    line.append(if ok { "empty_after_recovery=true" } else { "empty_after_recovery=false" });
+    let text = try line.completed() else |e| return 1i32;
+    println(text);
+    return if ok { 0i32 } else { 1i32 };
+}
+
+fn run_input(data: Slice[u8]) -> i32 can(Alloc, Block, Panic) {
+    let meta = inspect_input(data) ?? { eprintln("invalid input header or profile"); return 1; };
+    var s = Simulation.new(meta.seed);
+    s.profile = meta.profile;
+    if !play_input(inout s, data[meta.start..]) {
+        eprintln("invalid or incomplete input timeline");
+        return 1;
+    }
+    // Print the original state before the recovery probe changes anything.
+    var line = StrBuf.new();
+    defer (move line).dispose();
+    try fmt_into(inout line, "input_end_us={} hid={} frames={} layer={} mods={} media={} usages=",
+        s.clock.now, s.host.count, s.air.frames, s.hub.keys.layer(), s.host.last.mods, s.host.last.media) else |e| return 1i32;
+    var first = true;
+    for code in 1usize..112usize {
+        if s.host.last.down(code as u8) {
+            if !first { line.append(","); }
+            line.write_u64(code as u64);
+            first = false;
+        }
+    }
+    if first { line.append("-"); }
+    if s.vbus != 0 || s.halves[0].bootloader || s.halves[1].bootloader {
+        try fmt_into(inout line, " vbus={} left_uf2={} right_uf2={}",
+            s.vbus, s.halves[0].bootloader, s.halves[1].bootloader) else |e| return 1i32;
+    }
+    if s.endpoint.sleep.active || s.host.wake_requests != 0 {
+        try fmt_into(inout line, " suspended={} wake_requests={} last_wake_us={}",
+            s.endpoint.sleep.active, s.host.wake_requests, s.host.last_wake) else |e| return 1i32;
+    }
+    let text = try line.completed() else |e| return 1i32;
+    println(text);
+    let ok = recover(inout s);
+    return report(s, meta.seed, ok);
+}
+
+fn simulate(seed: u64, steps: usize, record: usize, profile: Profile, reserved: bool) -> i32 can(Alloc, Block, Ffi, Panic) {
+    var trace = StrBuf.new();
+    defer (move trace).dispose();
+    for i in 0usize..8usize {
+        if let Err(_) = trace.push_byte((seed >> (8u32 * (i as u32))) as u8) { return 1; }
+    }
+    if steps == 0 {
+        // Contact bounce, a two-sided Enter, Super held over a fade, USB
+        // removal and re-enumeration, then sustained mouse traffic.
+        let demo = [
+            12u8, 2u8, 221u8, 13u8, 2u8, 220u8,
+            1u8, 16u8, 0u8, 0u8, 19u8, 252u8, 14u8, 0u8, 255u8,
+            1u8, 41u8, 202u8, 18u8, 1u8, 0u8, 8u8, 41u8, 220u8, 30u8, 202u8, 0u8,
+            18u8, 0u8, 50u8, 28u8, 0u8, 22u8, 28u8, 1u8, 82u8,
+            25u8, 1u8, 30u8, 15u8, 26u8, 55u8, 0u8, 8u8, 220u8,
+            6u8, 8u8, 200u8, 30u8, 250u8, 0u8,
+        ];
+        if let Err(_) = trace.push_slice(demo[..]) { return 1; }
+    } else {
+        var rng = SeededRng.new(seed);
+        for i in 0usize..(steps * 3usize) {
+            if let Err(_) = trace.push_byte(rng.next_u64() as u8) { return 1; }
+        }
+    }
+    if record != 0 {
+        var metadata = StrBuf.new();
+        defer (move metadata).dispose();
+        if !header(profile, trace.len(), reserved, inout metadata) { return 1; }
+        let path = try arg_to_strbuf(record) else |err| return 1;
+        defer (move path).dispose();
+        let file = try File.open(path.as_slice(), O_CREAT | O_EXCL | O_WRONLY, 384u32) else |err| {
+            eprintln("cannot create recording (use a new path)");
+            return 1;
+        };
+        let written = match file.write_all(metadata.as_slice()) {
+            Ok(_) => file.write_all(trace.as_slice()),
+            Err(e) => Err(e),
+        };
+        if let Err(_) = (move file).close() { return 1; }
+        if let Err(_) = written { return 1; }
+    }
+    return run_trace(trace.as_slice(), profile, reserved);
+}
+
+pub fn main() -> i32 can(Alloc, Block, Ffi, Panic) {
+    if arg_eq(1, "replay") && count() == 3 {
+        let path = try arg_to_strbuf(2) else |err| return 1;
+        defer (move path).dispose();
+        let trace = try read_regular(path.as_slice(), MAX_RECORD) else |err| {
+            eprintln("cannot read trace or recording exceeds size limit");
+            return 1;
+        };
+        defer (move trace).dispose();
+        if is_input(trace.as_slice()) { return run_input(trace.as_slice()); }
+        let meta = try inspect(trace.as_slice()) else |err| { explain(err); return 1; };
+        return run_trace(trace.as_slice()[meta.start..], meta.profile, meta.reserved);
+    }
+    let bench = arg_eq(1, "benchmark");
+    let sweep = arg_eq(1, "stress");
+    let energy = arg_eq(1, "energy");
+    let sim = count() == 1 || arg_eq(1, "simulator");
+    if !bench && !energy && !sim && !sweep { return usage(); }
+    var profile = Profile { ..default };
+    var config = 0usize;
+    var board: Option[u64] = None;
+    var capacity = 100u64;
+    var seed = if sweep { 37267599444u64 } else { 12345u64 };
+    var steps = 0usize;
+    var record = 0usize;
+    var reserved = false;
+    var i = 2usize;
+    while i < count() {
+        if (sim || bench) && !reserved && arg_eq(i, "--reserved") {
+            reserved = true;
+            i += 1usize;
+            continue;
+        }
+        let next = i + 1usize;
+        if next == count() { return usage(); }
+        if arg_eq(i, "--seed") { seed = number(next) ?? return usage(); }
+        else if !sweep && config == 0 && arg_eq(i, "--profile") { config = next; }
+        else if energy && arg_eq(i, "--mah") {
+            capacity = number(next) ?? return usage();
+            if capacity == 0 || capacity > 1000000 { return usage(); }
+        } else if energy && arg_eq(i, "--board-na") {
+            let value = number(next) ?? return usage();
+            if value > MAX_NA { return usage(); }
+            board = Some(value);
+        } else if sim && arg_eq(i, "--record") { record = next; }
+        else if sim && arg_eq(i, "--fuzz") {
+            let n = number(next) ?? return usage();
+            if n == 0 || n > 65536 { return usage(); }
+            steps = n as usize;
+        } else { return usage(); }
+        i += 2usize;
+    }
+    if config != 0 { profile = load_profile(config) ?? return 2; }
+    if let Some(value) = board { profile.board_na = value; }
+    if bench { return if benchmark(seed, profile, reserved) { 0i32 } else { 1i32 }; }
+    if sweep { return if stress(seed) { 0i32 } else { 1i32 }; }
+    if energy { energy_report(seed, capacity, profile); return 0; }
+    return simulate(seed, steps, record, profile, reserved);
+}

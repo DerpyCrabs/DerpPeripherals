@@ -1,0 +1,39 @@
+// Run via bun run bootloader dongle --execute. The parent supplies only
+// the domain-specific key over an anonymous pipe, never in argv or env.
+import std.linux.args.{arg_eq, arg_to_strbuf, count};
+import std.linux.fs.{eprintln, stdin};
+import hidraw.{HidrawDevice};
+import report.{identify, validate_hidraw_path};
+import usb_boot.{FEATURE_ID, reply_frame};
+
+fn main() -> i32 can(Alloc, Ffi, Block) {
+    if count() != 3 || !arg_eq(1, "--enter-uf2") { return 2; }
+    let path = try arg_to_strbuf(2) else |err| return 2;
+    defer (move path).dispose();
+    if !validate_hidraw_path(path.as_slice()) { return 2; }
+    var dev = try HidrawDevice.open_control(path.as_slice()) else |err| {
+        eprintln("Cannot open the USB dongle for maintenance. Check hidraw permissions.");
+        return 1;
+    };
+    defer (move dev).close();
+    try identify(inout dev, true) else |err| {
+        eprintln("Not a compatible DerpPeripherals dongle with authenticated UF2 entry.");
+        return 1;
+    };
+    var key = [0u8; 32];
+    let input = stdin();
+    var used = 0usize;
+    while used < key.len() {
+        let n = try input.read((inout key).as_mut_slice()[used..]) else |err| return 1;
+        if n == 0 { return 1; }
+        used += n;
+    }
+    var wire = [0u8; 33];
+    wire[0] = FEATURE_ID;
+    let n = try dev.get_feature_report((inout wire).as_mut_slice()) else |err| {
+        eprintln("No USB bootloader challenge received.");
+        return 1;
+    };
+    let reply = reply_frame(key, wire, n) ?? return 1;
+    return if dev.send_boot_response(reply) { 0i32 } else { 3i32 };
+}

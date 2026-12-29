@@ -1,0 +1,81 @@
+// Hosted configuration. Use the same Profile field list for strict TOML input,
+// reproducible recordings and the metadata line of each report.
+import std.alloc.str.{StrBuf};
+import std.core.text.{slice_ends_with};
+import std.codec.toml.{TomlDoc};
+import std.linux.fs.{read_regular, eprintln};
+import std.linux.args.{arg_to_strbuf};
+import energy.{Profile};
+import matrix.{SAMPLE_US};
+
+pub const MAX_PROFILE: usize = 4096usize;
+pub const MAX_NA: u64 = 1000000000u64;
+
+pub enum ConfigError { Syntax, Names, Value, Scan, Current, Incomplete }
+
+fn setting(doc: TomlDoc, name: Slice[u8], fallback: u64, inout seen: usize) -> Result[u64, ConfigError] {
+    let node = doc.child(doc.root(), name) ?? return Ok(fallback);
+    let value = doc.as_i64(node) ?? return Err(ConfigError.Value);
+    if slice_ends_with(name, "_us") {
+        if value < 1 || value > 20000 { return Err(ConfigError.Value); }
+    } else if value < 0 || value > MAX_NA as i64 { return Err(ConfigError.Value); }
+    seen += 1usize;
+    return Ok(value as u64);
+}
+
+pub fn parse(input: Slice[u8], complete: bool) -> Result[Profile, ConfigError] can(Alloc) {
+    if input.len() > MAX_PROFILE { return Err(ConfigError.Syntax); }
+    let doc = try TomlDoc.parse(input) else |err| return Err(ConfigError.Syntax);
+    defer (move doc).dispose();
+    let defaults = Profile { ..default };
+    var seen = 0usize;
+    let p = Profile {
+        comptime for f in fields_of::[Profile]() {
+            f: try setting(doc, f.name, field(defaults, f), inout seen),
+        }
+    };
+    if seen == 0 || seen != doc.child_count(doc.root()) { return Err(ConfigError.Names); }
+    if complete {
+        comptime for f in fields_of::[Profile]() {
+            if f.index >= seen { return Err(ConfigError.Incomplete); }
+        }
+    }
+    if p.scan_us >= SAMPLE_US as u64 { return Err(ConfigError.Scan); }
+    if p.cpu_na < p.sleep_na || p.tx_na < p.sleep_na || p.boost_na < p.sleep_na
+        || p.peak_na < p.sleep_na || p.rx_na < p.sleep_na || p.rng_na < p.sleep_na {
+        return Err(ConfigError.Current);
+    }
+    return Ok(p);
+}
+
+pub fn explain(e: ConfigError) can(Block) {
+    match e {
+        ConfigError.Syntax => eprintln("invalid TOML profile or duplicate key"),
+        ConfigError.Names => eprintln("empty profile or unknown key, see profiles/default.toml"),
+        ConfigError.Value => eprintln("expected integer nA (0..1000000000) or microseconds (1..20000)"),
+        ConfigError.Scan => eprintln("scan_us must be shorter than the debounce sampling interval"),
+        ConfigError.Current => eprintln("CPU, radio and RNG levels must include at least the sleep_na baseline"),
+        ConfigError.Incomplete => eprintln("recording has an incomplete profile"),
+    }
+}
+
+pub fn load_profile(index: usize) -> Option[Profile] can(Alloc, Block, Ffi) {
+    let path = try arg_to_strbuf(index) else |err| return None;
+    defer (move path).dispose();
+    let file = try read_regular(path.as_slice(), MAX_PROFILE) else |err| {
+        eprintln("cannot read profile (regular file, maximum 4096 bytes)");
+        return None;
+    };
+    defer (move file).dispose();
+    let p = try parse(file.as_slice(), false) else |e| { explain(e); return None; };
+    return Some(p);
+}
+
+pub fn describe(p: Profile, inout out: StrBuf, toml: bool) -> bool can(Alloc) {
+    comptime for f in fields_of::[Profile]() {
+        if let Err(_) = fmt_into(inout out, "{}{}={}", if toml { "\n" } else { " " }, f.name, field(p, f)) {
+            return false;
+        }
+    }
+    return true;
+}

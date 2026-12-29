@@ -1,0 +1,27 @@
+{
+  "name": "derp-peripherals-tools",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@types/bun": "1.4.5",
+    "typescript": "5.9.3"
+  },
+  "scripts": {
+    "test": "bun tools/dev.ts test",
+    "simulator": "bun tools/dev.ts simulator",
+    "replay": "bun tools/dev.ts replay",
+    "benchmark": "bun tools/dev.ts benchmark",
+    "stress": "bun tools/dev.ts stress",
+    "energy": "bun tools/dev.ts energy",
+    "interactive": "bun tools/dev.ts interactive",
+    "diagnostics": "bun tools/dev.ts diagnostics",
+    "bootloader": "bun tools/dev.ts bootloader",
+    "verify": "bun tools/dev.ts verify",
+    "build": "bun tools/build.ts",
+    "recovery": "bun tools/recovery.ts",
+    "flash": "bun tools/install.ts flash",
+    "restore": "bun tools/install.ts restore",
+    "layout": "bun tools/import-layout.ts --check",
+    "typecheck": "tsc --noEmit"
+  }
+}

@@ -1,0 +1,358 @@
+import rune.{UiStyle, UiError, Frame};
+import rune.scene.{Point, FontWeight};
+import std.alloc.str.{StrBuf};
+import controller.{Desk, PAUSE, STEP, STEP_TEN, STEP_LONG, RELEASE, MOUSE, RESERVE, BLACKOUT, USB, BUSY, LEFT, RIGHT, DONGLE, LOSS, ACK, DELAY};
+import keycaps.{cap, hit, Thumbs};
+import peripherals.layout.{legend, binding, KEY, MEDIA, CLEAR};
+import peripherals.hid.{Report};
+import peripherals.transmitter.{TX_DBM};
+
+const PAPER: u32 = 0xf1f3f5ffu32;
+const WHITE: u32 = 0xffffffffu32;
+const INK: u32 = 0x182732ffu32;
+const DIM: u32 = 0x546774ffu32;
+const LIGHT: u32 = 0xb9cbd6ffu32;
+const MAT: u32 = 0x192833ffu32;
+const MINT: u32 = 0x73edc0ffu32;
+const GREEN: u32 = 0x006a53ffu32;
+const ORANGE: u32 = 0xffba70ffu32;
+const LINE: u32 = 0xdde5ebffu32;
+
+pub struct Canvas { scale: f32, x0: f32, y0: f32 }
+
+impl Canvas {
+    pub fn fit(d: Desk) -> Canvas {
+        let w = d.width as f32;
+        let h = d.height as f32;
+        let k = if w / 1200.0f32 < h / 836.0f32 { w / 1200.0f32 } else { h / 836.0f32 };
+        return Canvas { scale: k, x0: (w - 1200.0f32 * k) * 0.5f32, y0: (h - 836.0f32 * k) * 0.5f32 };
+    }
+    pub fn contact(self, x: f32, y: f32) -> Option[usize] {
+        return hit((x - self.x0) / self.scale, (y - self.y0) / self.scale);
+    }
+    fn at(self, x: f32, y: f32, w: f32, h: f32) -> UiStyle {
+        return UiStyle {
+            absolute: Some(Point { x: self.x0 + x * self.scale, y: self.y0 + y * self.scale }),
+            width: w * self.scale, height: h * self.scale, ..default
+        };
+    }
+    fn rect(self, f: Frame, x: f32, y: f32, w: f32, h: f32, r: f32, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var style = self.at(x, y, w, h);
+        style.bg_rgba = color;
+        style.radius = self.scale * r;
+        try f.begin_styled(style);
+        return f.end();
+    }
+    fn text(self, f: Frame, label: Slice[u8], x: f32, y: f32, w: f32, size: f32, bold: bool, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var style = self.at(x, y, w, size * 1.6f32);
+        style.fg_rgba = color;
+        style.font_size = size * self.scale;
+        style.font_weight = Some(if bold { FontWeight.SemiBold } else { FontWeight.Regular });
+        style.tabular_nums = true;
+        style.line_clamp = 1;
+        style.ellipsis = true;
+        return f.label_styled(label, style);
+    }
+    fn badge(self, f: Frame, label: Slice[u8], x: f32, y: f32, w: f32, fg: u32, bg: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        var style = self.at(x, y, w, 26.0f32);
+        style.bg_rgba = bg;
+        style.radius = 6.0f32 * self.scale;
+        style.align = 1;
+        style.justify = 1;
+        try f.begin_styled(style);
+        try f.label_styled(label, UiStyle { fg_rgba: fg, font_size: 12.5f32 * self.scale, font_weight: Some(FontWeight.SemiBold), ..default });
+        return f.end();
+    }
+    fn button(self, f: Frame, d: Desk, id: usize, label: Slice[u8], x: f32, y: f32, w: f32, on: bool) -> Result[(), UiError] can(Alloc, Ffi) {
+        var style = self.at(x, y, w, 32.0f32);
+        style.bg_rgba = if on { INK } else if d.hover == id { LINE } else { WHITE };
+        style.fg_rgba = if on { WHITE } else { INK };
+        style.border_rgba = if on { INK } else { 0xcad4dcffu32 };
+        style.border_width = self.scale;
+        style.radius = 8.0f32 * self.scale;
+        style.align = 1;
+        style.justify = 1;
+        style.font_size = 13.0f32 * self.scale;
+        style.font_weight = Some(FontWeight.Medium);
+        style.focus_rgba = Some(0x108872ffu32);
+        return f.button_styled(d.ids[id], label, style);
+    }
+
+    fn header(self, f: Frame, d: Desk) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.rect(f, 24.0, 17.0, 38.0, 38.0, 11.0, INK);
+        for i in 0usize..3usize {
+            let x = 33.0f32 + (i as f32) * 7.5f32;
+            try self.rect(f, x, if i == 1 { 24.0f32 } else { 29.0f32 }, 5.0, 16.0, 2.0, MINT);
+        }
+        try self.text(f, "Slimboard", 75.0, 19.0, 190.0, 24.0, true, INK);
+        try self.text(f, "Simulator", 228.0, 26.0, 125.0, 15.0, false, DIM);
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        if d.uinput { b.append(if d.muted { "uinput paused" } else { "uinput enabled" }); }
+        else { b.append("Seed  "); b.write_u64(d.seed); }
+        try self.text(f, try b.completed() else |e| return Err(UiError.Native), 353.0, 27.0, 185.0, 13.0, d.uinput,
+            if d.uinput { 0x9d3711ffu32 } else { DIM });
+        b.clear();
+        timestamp(inout b, d.sim.clock.now);
+        try self.rect(f, 547.0, 31.0, 9.0, 9.0, 5.0, if d.paused { 0xea8b38ffu32 } else { 0x008667ffu32 });
+        try self.text(f, try b.completed() else |e| return Err(UiError.Native), 566.0, 23.0, 184.0, 18.0, true, INK);
+        try self.button(f, d, PAUSE, if d.paused { "Resume" } else { "Pause" }, 749.0, 20.0, 132.0, true);
+        try self.button(f, d, STEP, "+1 ms", 890.0, 20.0, 80.0, false);
+        try self.button(f, d, STEP_TEN, "+10 ms", 979.0, 20.0, 87.0, false);
+        return self.button(f, d, STEP_LONG, "+250 ms", 1075.0, 20.0, 101.0, false);
+    }
+
+    fn key(self, d: Desk, thumbs: Thumbs, f: Frame, pos: usize) -> Result[(), UiError] can(Alloc, Ffi) {
+        let k = cap(pos);
+        let layer = d.sim.hub.keys.resolve(pos);
+        let action = binding(layer, pos);
+        let label = if action.kind == CLEAR { "LINK" } else { legend(layer, pos) };
+        let down = d.down(pos);
+        let y = if down { k.y + 3.0f32 } else { k.y };
+        let regular = (action.kind == KEY || action.kind == MEDIA) && pos < 36 && pos % 12 != 0 && pos % 12 != 11;
+        let color = if d.pinned[pos] { ORANGE } else if down { MINT } else if d.hover == pos { 0xb2f7ddffu32 }
+            else if pos == 38 || pos == 39 { 0x9ec5f0ffu32 } else if regular { 0xf3f6f7ffu32 } else { 0xc5d5e0ffu32 };
+        for level in 0usize..2usize {
+            let fill = if level == 0 { 0x8195a3ffu32 } else { color };
+            let cy = if level == 0 { k.y + 3.5f32 } else { y };
+            if pos >= 37 && pos <= 40 {
+                var image = self.at(k.x - 64.0f32, cy - 64.0f32, 128.0, 128.0);
+                image.image_tint = Some(fill);
+                try thumbs.draw(f, pos, image);
+            } else {
+                try self.rect(f, k.x - k.w * 0.5f32, cy - k.h * 0.5f32, k.w, k.h, 9.0, fill);
+            }
+        }
+        var style = self.at(k.x - k.w * 0.5f32, y - k.h * 0.5f32, k.w, k.h);
+        style.radius = self.scale * 9.0f32;
+        style.focus_rgba = Some(0x129776ffu32);
+        style.font_size = self.scale * (if label.len() <= 1 { 21.0f32 } else if label.len() >= 5 { 13.0f32 } else { 15.0f32 });
+        style.font_weight = Some(FontWeight.SemiBold);
+        style.fg_rgba = INK;
+        style.align = 1;
+        style.justify = 1;
+        return f.button_styled(d.ids[pos], label, style);
+    }
+}
+
+fn digits(inout b: StrBuf, n: u64) can(Alloc) {
+    if n < 10 { b.append("0"); }
+    b.write_u64(n);
+}
+
+fn timestamp(inout b: StrBuf, us: u64) can(Alloc) {
+    let ms = us / 1000u64;
+    digits(inout b, ms / 3600000u64); b.append(":");
+    digits(inout b, ms / 60000u64 % 60u64); b.append(":");
+    digits(inout b, ms / 1000u64 % 60u64); b.append(".");
+    if ms % 1000u64 < 100 { b.append("0"); }
+    digits(inout b, ms % 1000u64);
+}
+
+fn byte(inout b: StrBuf, n: u8) can(Alloc) {
+    if n < 16 { b.append("0"); }
+    b.write_upper_hex_u64(n as u64);
+}
+
+// Show the report the USB host consumed, even when it differs from the
+// physical contacts due to an undecided combo or an outstanding retry.
+fn describe(inout b: StrBuf, r: Report) can(Alloc) {
+    let mods = ["Ctrl", "Shift", "Alt", "Super", "RCtrl", "RShift", "RAlt", "RSuper"];
+    for i in 0usize..8usize {
+        if (r.mods & (1u8 << (i as u32))) != 0 { b.append(mods[i]); b.append("  "); }
+    }
+    for i in 1usize..112usize {
+        if !r.down(i as u8) { continue; }
+        var found = false;
+        for layer in 0usize..4usize {
+            for pos in 0usize..42usize {
+                let key = binding(layer, pos);
+                if key.kind == KEY && key.code == i as u8 && key.mods == 0 {
+                    b.append(legend(layer, pos));
+                    found = true;
+                    break;
+                }
+            }
+            if found { break; }
+        }
+        if !found { b.append("0x"); byte(inout b, i as u8); }
+        b.append("  ");
+    }
+    let media = ["Next", "Prev", "Play", "Vol +", "Vol −"];
+    for i in 0usize..5usize {
+        if (r.media & (1u8 << (i as u32))) != 0 { b.append(media[i]); b.append("  "); }
+    }
+    if r == Report.empty() { b.append("All keys released"); }
+}
+
+impl Canvas {
+    fn buf(self, f: Frame, b: StrBuf, x: f32, y: f32, w: f32, size: f32, bold: bool, color: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        let label = try b.completed() else |e| return Err(UiError.Native);
+        return self.text(f, label, x, y, w, size, bold, color);
+    }
+
+    fn half(self, d: Desk, f: Frame, side: usize) -> Result[(), UiError] can(Alloc, Ffi) {
+        let h = d.sim.halves[side];
+        let x = if side == 0 { 53.0f32 } else { 915.0f32 };
+        let status = if h.bootloader { "UF2" } else if !h.meter.powered { "Off" } else if h.tx.offline { "Searching" }
+            else if h.tx.waiting { "Waiting for ACK" } else if h.sleeping() { "Asleep" } else { "Scanning" };
+        let accent = if !h.meter.powered || h.tx.offline || h.bootloader { ORANGE } else if h.sleeping() { LIGHT } else { MINT };
+        try self.rect(f, x, 96.0, 8.0, 8.0, 4.0, accent);
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        b.append(if side == 0 { "LEFT" } else { "RIGHT" }); b.append("   ·   "); b.append(status);
+        try self.buf(f, b, x + 17.0f32, 90.0, 215.0, 14.0, true, accent);
+        b.clear();
+        let value = h.meter.average_ua(d.sim.profile);
+        b.append("Average current    ");
+        try b.push_f64_fixed(value, 1) else |e| return Err(UiError.Native);
+        b.append(" µA");
+        try self.buf(f, b, x, 398.0, 230.0, 14.0, true, WHITE);
+        try self.rect(f, x, 425.0, 226.0, 5.0, 2.5, 0x3c505fff);
+        let width = if value > 500.0f64 { 226.0f32 } else { (value * 0.452f64) as f32 };
+        if width > 0.0f32 { try self.rect(f, x, 425.0, width, 5.0, 2.5, MINT); }
+        b.clear();
+        b.append("TX  "); b.write_u64(h.meter.attempts);
+        b.append("    Retries  "); b.write_u64(h.meter.retries);
+        b.append("    "); b.write_u64(TX_DBM as u64); b.append(" dBm");
+        return self.buf(f, b, x, 439.0, 244.0, 12.0, false, LIGHT);
+    }
+
+    fn board(self, d: Desk, thumbs: Thumbs, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.rect(f, 22.0, 73.0, 1156.0, 416.0, 19.0, MAT);
+        let labels = ["Base", "Numbers", "Symbols", "Function", "Windows"];
+        for i in 0usize..5usize {
+            let active = (d.sim.hub.keys.layers & (1u8 << (i as u32))) != 0;
+            let selected = d.sim.hub.keys.layer() == i;
+            try self.badge(f, labels[i], 366.0f32 + (i as f32) * 95.0f32, 82.0, 89.0,
+                if selected { INK } else if active { MINT } else { LIGHT },
+                if selected { MINT } else { 0x2a3c4affu32 });
+        }
+        for pos in 0usize..42usize { try self.key(d, thumbs, f, pos); }
+        for side in 0usize..2usize { try self.half(d, f, side); }
+        let mods = ["Ctrl", "Shift", "Alt", "Super"];
+        for i in 0usize..4usize {
+            let active = (d.sim.host.last.mods & (0x11u8 << (i as u32))) != 0;
+            try self.badge(f, mods[i], 23.0f32 + (i as f32) * 72.0f32, 505.0, 66.0,
+                if active { WHITE } else { DIM }, if active { GREEN } else { LINE });
+        }
+        let hint = if d.paused { "Click a key to pin or release it, then step forward in time." }
+            else { "Hold left button to press     ·     Right-click to pin     ·     Pause to step through time" };
+        try self.text(f, hint, 341.0, 508.0, 649.0, 13.0, false, DIM);
+        return self.button(f, d, RELEASE, "Release all", 1005.0, 502.0, 171.0, false);
+    }
+
+    fn history(self, d: Desk, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.rect(f, 22.0, 548.0, 558.0, 266.0, 15.0, WHITE);
+        try self.text(f, "USB HID", 43.0, 563.0, 124.0, 18.0, true, INK);
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        b.append("Reports  "); b.write_u64(d.sim.host.count);
+        try self.buf(f, b, 175.0, 568.0, 222.0, 13.0, false, DIM);
+        let usb = d.sim.host.connected;
+        let sleep = d.sim.endpoint.sleep;
+        let label = if sleep.active {
+            if sleep.requested { "Accept wake request" } else { "Resume USB" }
+        } else if usb { "USB connected" } else { "USB disconnected" };
+        try self.button(f, d, USB, label, 403.0, 560.0, 157.0, !usb || sleep.active);
+        try self.rect(f, 42.0, 603.0, 518.0, 35.0, 7.0, PAPER);
+        b.clear();
+        b.append("01   ");
+        for v in d.sim.host.last.keyboard() { byte(inout b, v); b.append(" "); }
+        b.append("    02   "); byte(inout b, d.sim.host.last.media);
+        try self.buf(f, b, 53.0, 612.0, 501.0, 13.0, true, INK);
+        try self.text(f, "TIME", 44.0, 652.0, 140.0, 11.0, true, DIM);
+        try self.text(f, "RECEIVED BY HOST", 202.0, 652.0, 354.0, 11.0, true, DIM);
+        if d.sim.host.count == 0 {
+            try self.text(f, "Press a key to see the first report.", 44.0, 689.0, 510.0, 14.0, false, DIM);
+        }
+        for i in 0usize..5usize {
+            if (i as u64) >= d.sim.host.count { break; }
+            let event = d.sim.host.at(d.sim.host.count - 1u64 - (i as u64)) ?? break;
+            let y = 677.0f32 + (i as f32) * 24.0f32;
+            b.clear();
+            timestamp(inout b, event.at);
+            try self.buf(f, b, 44.0, y, 132.0, 13.0, false, DIM);
+            let held = event.value != Report.empty();
+            try self.rect(f, 181.0, y + 6.0f32, 7.0, 7.0, 4.0, if held { GREEN } else { 0xb9c7d0ffu32 });
+            b.clear();
+            describe(inout b, event.value);
+            try self.buf(f, b, 202.0, y, 356.0, 14.0, held, if held { INK } else { DIM });
+        }
+        return Ok(());
+    }
+
+    fn settings(self, d: Desk, f: Frame, id: usize, x: f32, name: Slice[u8], value: u32) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.text(f, name, x, 644.0, 165.0, 12.5, false, DIM);
+        try self.button(f, d, id, "−", x, 668.0, 33.0, false);
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        if id == DELAY {
+            b.write_u64(value as u64);
+            b.append(" µs");
+        } else {
+            b.write_u64((value / 100u32) as u64);
+            let fraction = value % 100u32;
+            if fraction != 0 {
+                b.append(".");
+                if fraction < 10 { b.append("0"); }
+                b.write_u64(fraction as u64);
+            }
+            b.append("%");
+        }
+        let label = try b.completed() else |e| return Err(UiError.Native);
+        try self.badge(f, label, x + 35.0f32, 671.0, 90.0, INK, WHITE);
+        return self.button(f, d, id + 1usize, "+", x + 127.0f32, 668.0, 33.0, false);
+    }
+
+    fn radio(self, d: Desk, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+        try self.rect(f, 594.0, 548.0, 584.0, 266.0, 15.0, WHITE);
+        try self.text(f, "Radio link", 615.0, 563.0, 107.0, 18.0, true, INK);
+        let mhz = ["2408 MHz", "2442 MHz", "2476 MHz"];
+        if d.sim.dongle { try self.text(f, mhz[d.sim.hub.channel], 731.0, 567.0, 103.0, 14.0, true, GREEN); }
+        else { try self.text(f, "Dongle off", 731.0, 567.0, 103.0, 14.0, true, 0x9d3711ffu32); }
+        try self.button(f, d, RESERVE, "Reserve slots", 847.0, 560.0, 151.0, d.sim.reserved);
+        try self.button(f, d, MOUSE, "1 kHz mouse", 1006.0, 560.0, 151.0, d.sim.mouse);
+        var b = StrBuf.new();
+        defer (move b).dispose();
+        b.append("Frames  "); b.write_u64(d.sim.air.frames);
+        b.append("     Lost  "); b.write_u64(d.sim.air.lost);
+        b.append("     Collisions  "); b.write_u64(d.sim.air.collisions);
+        let motion = d.sim.mouse_sent != 0;
+        try self.buf(f, b, 616.0, if motion { 595.0f32 } else { 604.0f32 }, 542.0, 12.5, false, DIM);
+        if motion {
+            b.clear();
+            b.append("Mouse    TX  "); b.write_u64(d.sim.mouse_sent);
+            b.append("    RX  "); b.write_u64(d.sim.mouse_delivered);
+            b.append("    USB  "); b.write_u64(d.sim.mouse_usb.reports);
+            if let Some(rate) = d.sim.mouse_hz() {
+                b.append("   ·   "); b.write_u64(rate); b.append(" Hz avg");
+            }
+            b.append("     Max gap  "); b.write_u64(d.sim.mouse_usb.max_gap / 1000u64);
+            b.append(" ms");
+            try self.buf(f, b, 616.0, 613.0, 542.0, 12.5, false, DIM);
+        }
+        try self.rect(f, 615.0, 632.0, 542.0, 1.0, 0.0, LINE);
+        let faults = d.sim.air.faults;
+        try self.settings(d, f, LOSS, 615.0, "Data loss", faults.loss);
+        try self.settings(d, f, ACK, 805.0, "ACK loss", faults.ack_loss);
+        try self.settings(d, f, DELAY, 995.0, "Delay", faults.latency);
+        try self.button(f, d, BLACKOUT, "Block all traffic", 615.0, 713.0, 183.0, faults.blackout);
+        try self.button(f, d, BUSY, "Block channel", 806.0, 713.0, 173.0, faults.busy_channels != 0);
+        try self.text(f, "Restart", 616.0, 769.0, 123.0, 13.0, false, DIM);
+        let left = d.sim.vbus & 1u8 != 0;
+        let right = d.sim.vbus & 2u8 != 0;
+        try self.button(f, d, LEFT, if left { "Left · USB" } else { "Left" }, 747.0, 762.0, 119.0, left);
+        try self.button(f, d, RIGHT, if right { "Right · USB" } else { "Right" }, 874.0, 762.0, 125.0, right);
+        return self.button(f, d, DONGLE, "Dongle", 1007.0, 762.0, 149.0, false);
+    }
+
+    pub fn draw(self, d: Desk, thumbs: Thumbs, f: Frame) -> Result[(), UiError] can(Alloc, Ffi) {
+        try f.begin_styled(UiStyle { width: d.width as f32, height: d.height as f32, bg_rgba: PAPER, ..default });
+        try self.header(f, d);
+        try self.board(d, thumbs, f);
+        try self.history(d, f);
+        try self.radio(d, f);
+        return f.end();
+    }
+}

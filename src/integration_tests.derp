@@ -1,0 +1,635 @@
+import simulation.{Simulation};
+import virtual.{Fault, SLOTS};
+import air.{Faults};
+import hid.{Report};
+import transmitter.{LEASE_US};
+import timebase.{NEVER};
+
+fn idle(s: Simulation) -> bool {
+    return s.host.last == Report.empty() && s.hub.keys.usb.current == Report.empty()
+        && s.hub.keys.usb.count == 0 && s.hub.keys.masks == [0u32; 2]
+        && s.halves[0].sleeping() && s.halves[1].sleeping();
+}
+
+@test
+fn clock_faults_stop_dispatch_and_preserve_the_first_cause() can(Panic) {
+    var s = Simulation.new(1);
+    s.key(1, true);
+    assert(s.run_until(10) == Ok(()));
+    assert(s.run_until(9) == Err(Fault.Range));
+    assert(s.run_until(50000) == Err(Fault.Range));
+    assert(s.clock.now == 10 && s.host.count == 0);
+    var other = Simulation.new(2);
+    other.clock.arm(SLOTS, 0);
+    other.clock.cancel(usize.MAX);
+    assert(other.run_until(u64.MAX) == Err(Fault.Target));
+    var overflow = Simulation.new(3);
+    assert(overflow.run_until(u64.MAX) == Err(Fault.Range));
+}
+
+@test
+fn wake_after_week_no_idle_interrupts() can(Panic) {
+    var s = Simulation.new(1);
+    let week = 604800000000u64;
+    s.after(week);
+    assert(s.clock.events == 0 && s.air.frames == 0);
+    s.bounce(1, true);
+    s.after(19000);
+    let first = s.host.at(0) ?? panic("lost first key");
+    assert(first.value.down(20) && first.at - week < 20000);
+    assert(s.halves[0].meter.wakeups == 1 && s.halves[1].meter.wakeups == 0);
+    s.bounce(1, false);
+    s.after(15000);
+    assert(idle(s) && s.host.count == 2);
+    let events = s.clock.events;
+    s.after(week);
+    assert(s.clock.events == events);
+    s.key(6, true);
+    s.after(19000);
+    assert(s.host.last.down(28));
+}
+
+@test
+fn simultaneous_halves_and_hold_survive_wrap() can(Panic) {
+    var s = Simulation.new(12345);
+    s.until(4294960000);
+    s.key(2, true);
+    s.key(8, true);
+    s.after(30000);
+    assert(s.host.last.down(26) && s.host.last.down(12));
+    s.after(1100000);
+    assert(s.host.count == 2 && s.hub.expired == 0);
+    s.release_all();
+    s.after(200000);
+    assert(idle(s));
+    // Both sessions are now warm. The next pair has no handshake stagger,
+    // so the identical wake and debounce deadlines force a real collision.
+    let before = s.air.collisions;
+    s.key(2, true);
+    s.key(8, true);
+    s.after(20000);
+    assert(s.air.collisions > before && s.host.last.down(26) && s.host.last.down(12));
+    s.release_all();
+    s.after(30000);
+    assert(idle(s));
+}
+
+@test
+fn release_lost_and_reconnect() can(Panic) {
+    var s = Simulation.new(22);
+    s.key(41, true);
+    s.after(18000);
+    assert(s.host.last.mods == 8);
+    s.air.faults.blackout = true;
+    s.key(41, false);
+    s.after(220000);
+    assert(s.hub.expired == 1 && idle(s));
+    s.air.faults.blackout = false;
+    s.key(8, true);
+    s.after(60000);
+    assert(s.host.last.down(12) && s.host.last.mods == 0);
+    s.release_all();
+    s.after(30000);
+    assert(idle(s));
+}
+
+@test
+fn short_fade_retains_space_and_letters_even_after_release() can(Panic) {
+    // On the installed build the last attempt was at 97 ms. The press
+    // queued at 90 ms and both releases were discarded together.
+    for pos in [37usize, 2usize, 9usize] {
+        let side = if pos == 9 { 1usize } else { 0usize };
+        let first = if side == 0 { 1usize } else { 8usize };
+        let usage = if pos == 37 { 44u8 } else if pos == 2 { 26u8 } else { 18u8 };
+        for duration in [40000u64, 50000u64, 70000u64, 90000u64] {
+            for hold in [18000u64, 62000u64] {
+                var s = Simulation.new(7);
+                s.after(4294900000);
+                s.key(first, true);
+                s.after(50000);
+                s.air.faults.blackout = true;
+                s.after(5000);
+                s.key(first, false);
+                s.after(33000);
+                s.key(pos, true);
+                let until_clear = duration - 38000u64;
+                if hold < until_clear {
+                    s.after(hold);
+                    s.key(pos, false);
+                    s.after(until_clear - hold);
+                    s.air.faults.blackout = false;
+                } else {
+                    s.after(until_clear);
+                    s.air.faults.blackout = false;
+                    s.after(hold - until_clear);
+                    s.key(pos, false);
+                }
+                s.after(220000);
+                assert(s.host.count == 4 && idle(s) && s.hub.expired == 0);
+                assert((s.host.at(0) ?? panic("missing first")).value.down(if side == 0 { 20u8 } else { 12u8 }));
+                assert((s.host.at(1) ?? panic("missing up")).value == Report.empty());
+                assert((s.host.at(2) ?? panic("missing second")).value.down(usage));
+                assert(s.halves[side].tx.dropped == 0 && s.halves[side].tx.count == 0);
+            }
+        }
+    }
+}
+
+@test
+fn released_taps_survive_an_extended_fade_in_order() can(Panic) {
+    for channel in 0usize..3usize {
+        for side in 0usize..2usize {
+            let positions = if side == 0 { [1usize, 37usize, 2usize] } else { [19usize, 8usize, 19usize] };
+            let codes = if side == 0 { [20u8, 44u8, 26u8] } else { [13u8, 12u8, 13u8] };
+            var s = Simulation.new(81);
+            s.after(4294900000);
+            s.hub.channel = channel;
+            s.air.faults.blackout = true;
+            for pos in positions {
+                s.key(pos, true);
+                s.after(55000);
+                s.key(pos, false);
+                s.after(40000);
+            }
+            assert(s.host.count == 0 && s.halves[side].tx.count == 6);
+            s.air.faults.blackout = false;
+            s.after(105000);
+            for i in 0u64..3u64 {
+                let down = s.host.at(i * 2u64) ?? panic("missing buffered tap");
+                let up = s.host.at(i * 2u64 + 1u64) ?? panic("missing buffered release");
+                assert(down.value.down(codes[i as usize]) && up.value == Report.empty());
+            }
+            assert(s.host.count == 6 && idle(s) && s.hub.expired == 0 && s.halves[side].tx.dropped == 0);
+        }
+    }
+}
+
+@test
+fn lost_ack_across_expiry_preserves_rollover_and_a_second_press() can(Panic) {
+    for rollover in [false, true] {
+        var s = Simulation.new(322);
+        s.after(4294800000);
+        s.key(8, true);
+        s.after(30000);
+        s.key(8, false);
+        s.after(30000);
+        s.air.faults.ack_loss = 10000;
+        s.key(10, true);
+        s.after(30000);
+        assert(s.host.last.down(19) && s.host.count == 3 && s.hub.links[1].duplicates >= 4);
+        if rollover { s.key(8, true); }
+        s.after(25000);
+        s.key(10, false);
+        s.after(35000);
+        if rollover { s.key(8, false); }
+        s.after(115000);
+        assert(s.host.count == 4 && s.host.last == Report.empty() && s.hub.expired == 1);
+        s.key(10, true);
+        s.after(55000);
+        s.key(10, false);
+        s.after(15000);
+        s.air.faults.ack_loss = 0;
+        s.after(115000);
+        if rollover {
+            let letter = (s.host.at(4) ?? panic("lost overlap")).value;
+            assert(letter.down(12) && !letter.down(19));
+        }
+        assert(s.host.count == if rollover { 8u64 } else { 6u64 });
+        assert((s.host.at(s.host.count - 2u64) ?? panic("second P")).value.down(19));
+        assert(idle(s) && s.halves[1].tx.dropped == 0);
+    }
+}
+
+@test
+fn a_deaf_right_half_can_move_the_channel_while_the_left_types() can(Panic) {
+    var s = Simulation.new(562);
+    s.key(10, true);
+    s.after(30000);
+    s.key(10, false);
+    s.after(30000);
+    assert(s.hub.channel == 0 && s.halves[1].tx.linked);
+    // Drop replies to the right only, even at full power.
+    s.air.faults.downlink_min_dbm[1] = 9;
+    s.key(10, true);
+    s.after(3000);
+    s.key(1, true);
+    s.after(42000);
+    assert(s.hub.links[1].duplicates >= 6 && s.hub.links[0].accepted != 0 && s.hub.channel == 1);
+    s.air.faults.downlink_min_dbm[1] = 0;
+    s.after(55000);
+    assert(s.host.last.down(19) && s.host.last.down(20));
+    s.release_all();
+    s.after(70000);
+    assert(s.hub.expired == 0 && idle(s));
+}
+
+@test
+fn initial_tap_survives_blackout_and_next_probe_can_be_lost() can(Panic) {
+    for pos in [37usize, 8usize] {
+        let side = if pos == 37 { 0usize } else { 1usize };
+        let usage = if side == 0 { 44u8 } else { 12u8 };
+        for channel in 0usize..3usize {
+            var s = Simulation.new(457);
+            s.hub.channel = channel;
+            s.air.faults.blackout = true;
+            s.key(pos, true);
+            s.after(62000);
+            s.key(pos, false);
+            s.after(23000);
+            s.air.faults.blackout = false;
+            s.after(80000);
+            assert(s.host.count == 2 && (s.host.at(0) ?? panic("initial tap")).value.down(usage));
+            assert(idle(s) && s.halves[side].tx.dropped == 0);
+            s.key(pos, true);
+            s.after(55000);
+            assert(s.host.last.down(usage));
+            s.air.faults.blackout = true;
+            s.key(pos, false);
+            s.after(260000);
+            assert(s.hub.expired == 1 && s.halves[side].tx.offline && idle(s));
+            s.air.faults.blackout = false;
+            // Lose the first probe that could reach this receiver.
+            s.air.faults.burst = (channel as u32) + 1u32;
+            s.key(pos, true);
+            s.after(32000);
+            assert(s.host.last.down(usage) && !s.halves[side].tx.offline);
+            s.key(pos, false);
+            s.after(80000);
+            assert(s.host.count == 6 && idle(s));
+        }
+    }
+}
+
+@test
+fn ack_drop_corruption_duplicates_and_order() can(Panic) {
+    var s = Simulation.new(33);
+    s.key(2, true);
+    s.after(12000);
+    s.air.faults.ack_loss = 10000;
+    s.key(2, false);
+    s.after(8000);
+    assert(s.host.last == Report.empty());
+    s.after(1000);
+    assert(s.hub.duplicates > 0 && s.host.count == 2);
+    s.air.faults = Faults { duplicate: 10000, ..default };
+    s.after(55000);
+    assert(s.host.count == 2);
+    s.key(2, true);
+    s.after(50000);
+    assert(s.air.duplicates > 0 && s.host.count == 3 && s.host.last.down(26));
+    s.air.faults = Faults { corrupt: 10000, reorder: 10000, ..default };
+    s.key(2, false);
+    s.after(27000);
+    assert(s.air.corrupted > 0 && s.air.reordered > 0);
+    s.air.faults = Faults { ..default };
+    s.after(500000);
+    assert(idle(s));
+}
+
+@test
+fn window_macro_through_both_radios_and_usb() can(Panic) {
+    var s = Simulation.new(44);
+    s.key(38, true);
+    s.after(10000);
+    s.key(12, true);
+    s.after(11000);
+    s.key(12, false);
+    s.after(11000);
+    s.key(38, false);
+    s.after(11000);
+    assert(s.hub.keys.layer() == 4 && s.host.count == 0);
+    s.key(40, true);
+    s.after(10000);
+    s.key(14, true);
+    s.after(20000);
+    s.key(14, false);
+    s.after(50000);
+    assert(s.host.count == 4);
+    let pressed = s.host.at(1) ?? panic("missing chord");
+    let arrow_up = s.host.at(2) ?? panic("missing key up");
+    let gui_up = s.host.at(3) ?? panic("missing Super up");
+    assert(pressed.value.down(80) && pressed.value.mods == 10);
+    assert(!arrow_up.value.down(80) && arrow_up.value.mods == 10);
+    assert(gui_up.at > arrow_up.at && gui_up.value.mods == 2);
+    s.key(40, false);
+    s.after(20000);
+    assert(idle(s) && s.hub.keys.layer() == 0);
+}
+
+@test
+fn cold_cross_half_combos() can(Panic) {
+    for seed in 1usize..20usize {
+        var s = Simulation.new(seed as u64);
+        s.key(16, true);
+        s.key(19, true);
+        s.after(35000);
+        assert(s.host.count == 1 && s.host.last.down(40));
+        s.release_all();
+        s.after(260000);
+        assert(idle(s) && s.host.count == 2);
+    }
+}
+
+@test
+fn reset_usb_and_power_transitions() can(Panic) {
+    var s = Simulation.new(123);
+    s.key(7, true);
+    s.after(20000);
+    s.usb(false);
+    s.after(54000);
+    assert(s.host.last == Report.empty() && s.hub.keys.usb.current.down(24));
+    s.usb(true);
+    s.after(3000);
+    assert(s.host.last.down(24));
+    s.reset(2);
+    s.after(130000);
+    assert(s.host.last.down(24));
+    s.reset(1);
+    s.after(35000);
+    assert(s.host.last.down(24));
+    s.power(1, false);
+    s.after(200000);
+    assert(s.host.last == Report.empty());
+    s.key(7, false);
+    s.power(1, true);
+    s.after(20000);
+    assert(idle(s));
+}
+
+@test
+fn battery_readings_follow_activity_without_idle_traffic() can(Panic) {
+    var s = Simulation.new(893);
+    s.halves[0].battery_mv = 4060;
+    s.halves[1].battery_mv = 3510;
+    s.vbus = 2;
+    s.key(1, true);
+    s.key(10, true);
+    s.after(30000);
+    s.release_all();
+    s.after(50000);
+    let report = s.hub.diagnostics();
+    assert(report[0] == 1 && report[28] == 2 && report[29] == 81 && report[56] == 3 && report[57] == 255);
+    assert(s.hub.links[0].mv == 4060 && s.hub.links[1].mv == 3510);
+    assert(s.hub.links[0].accepted + s.hub.links[1].accepted == s.hub.accepted);
+    assert(s.hub.links[0].duplicates + s.hub.links[1].duplicates == s.hub.duplicates);
+    let before = s.clock.events;
+    let frames = s.air.frames;
+    s.after(86400000000);
+    assert(s.clock.events == before && s.air.frames == frames);
+    assert(s.halves[0].meter.samples == 1 && s.halves[1].meter.samples == 1);
+    assert(s.hub.links[0].sample_ms >= 86400000);
+    s.vbus = 0;
+    s.key(10, true);
+    s.after(26000);
+    assert(s.hub.diagnostics()[57] == 8 && s.halves[1].meter.samples == 2);
+    s.key(10, false);
+    s.after(90000);
+    assert(idle(s) && s.halves[1].meter.samples == 2 && s.halves[0].meter.samples == 1);
+}
+
+@test
+fn new_chord_interrupts_slow_search_with_a_key_still_held() can(Panic) {
+    for outage in [250000u64, 1000000u64] {
+        for channel in 0usize..3usize {
+            var s = Simulation.new(7);
+            s.after(4294600000);
+            s.key(40, true);
+            s.after(200000);
+            assert(s.host.last.mods == 2);
+            s.air.faults.ack_loss = 10000;
+            s.after(outage);
+            assert(s.hub.expired == 1 && s.host.last == Report.empty());
+            s.air.faults.ack_loss = 0;
+            s.hub.channel = channel;
+            s.after(100000);
+            let before = s.host.count;
+            s.key(10, true);
+            s.after(20000);
+            assert(s.host.last.mods == 2 && s.host.last.down(19));
+            s.after(40000);
+            s.key(10, false);
+            s.after(20000);
+            assert(s.host.last.mods == 2 && !s.host.last.down(19));
+            s.key(40, false);
+            s.after(200000);
+            // A reappearing Shift is reported before P. A probe that
+            // already restored Shift needs no extra modifier report.
+            var letters = 0usize;
+            for i in before..s.host.count {
+                let r = (s.host.at(i) ?? panic("lost history")).value;
+                if r.down(19) { assert(r.mods == 2); letters += 1usize; }
+            }
+            assert(letters == 1 && idle(s));
+        }
+    }
+}
+
+@test
+fn unplugged_dongle_backoff_and_held_restore() can(Panic) {
+    var s = Simulation.new(4389);
+    s.power(2, false);
+    s.key(5, true);
+    s.after(10000000);
+    // At most 44 probes during the 400 ms recovery window, then
+    // bounded 96/192/384 ms backoff over the rest of the ten seconds.
+    assert(s.halves[0].meter.attempts <= 72 && s.host.count == 0);
+    s.power(2, true);
+    s.after(2000000);
+    assert(s.host.last.down(23));
+    s.key(5, false);
+    s.after(30000);
+    assert(idle(s));
+}
+
+@test
+fn confirmed_hold_limits_search_and_release_stops_the_radio() can(Panic) {
+    for pos in [1usize, 8usize] {
+        let side = if pos == 1 { 0usize } else { 1usize };
+        var s = Simulation.new(534);
+        s.after(4294900000);
+        s.key(pos, true);
+        s.after(25000);
+        assert(s.host.count == 1 && s.hub.accepted == 1);
+        s.air.faults.blackout = true;
+        s.after(300000);
+        assert(s.hub.expired == 1 && s.host.count == 2 && s.host.last == Report.empty());
+        let burst = s.halves[side].meter.attempts;
+        // Even a confirmed hold has a bounded fast search. After the
+        // acquisition budget, only the slow backoff remains.
+        assert(s.halves[side].tx.offline && burst <= 150);
+        s.after(10000000);
+        assert(s.halves[side].meter.attempts - burst <= 29);
+        s.key(pos, false);
+        s.after(30000);
+        assert(s.halves[side].sleeping());
+        let frames = s.air.frames;
+        s.after(86400000000);
+        assert(s.air.frames == frames && s.host.count == 2);
+    }
+}
+
+@test
+fn absent_receiver_cost_and_first_tap_on_each_channel() can(Panic) {
+    for channel in 0usize..3usize {
+        var s = Simulation.new(890);
+        s.power(2, false);
+        for i in 0usize..16usize {
+            s.key(8, true);
+            s.after(65000);
+            s.key(8, false);
+            s.after(180000);
+        }
+        // Even while typing throughout a complete outage, only the first
+        // tap pays for fast search. The last tap can still be recovered.
+        s.after(300000);
+        assert(s.halves[1].tx.offline && s.halves[1].sleeping());
+        assert(s.halves[1].meter.attempts <= 44 + 15 * 6);
+        assert(s.halves[1].meter.peak == s.halves[1].meter.tx);
+        s.power(2, true);
+        s.hub.channel = channel;
+        s.key(8, true);
+        s.after(17000);
+        assert(s.host.last.down(12) && !s.halves[1].tx.offline);
+        s.key(8, false);
+        s.after(16000);
+        assert(idle(s));
+    }
+}
+
+@test
+fn mouse_load_and_fast_typing() can(Panic) {
+    var s = Simulation.new(105);
+    s.set_mouse(true);
+    for i in 0usize..40usize {
+        let pos = if i % 2usize == 0 { 4usize } else { 6usize };
+        s.key(pos, true);
+        s.after(10000);
+        s.key(pos, false);
+        s.after(15000);
+    }
+    s.set_mouse(false);
+    s.after(100000);
+    assert(s.mouse_sent >= 1000 && s.mouse_delivered >= 800);
+    assert(s.host.count == 80 && idle(s));
+}
+
+@test
+fn usb_waits_for_the_radio_reply_launch() can(Panic) {
+    // Prime the left side, then sweep the USB poll boundary during 1 kHz traffic.
+    // The main loop submits to TinyUSB only after the ACK launch.
+    for phase in 0u64..20u64 {
+        var s = Simulation.new(109u64 + phase);
+        s.key(1, true);
+        s.after(30000);
+        s.key(1, false);
+        s.after(30000);
+        let n = s.host.count;
+        s.set_mouse(true);
+        s.after(3000u64 + phase * 50u64);
+        let before = s.hub.accepted;
+        s.key(1, true);
+        let deadline = s.clock.now + 18000u64;
+        while s.hub.accepted == before && s.clock.now < deadline { s.after(10); }
+        let received_by = s.clock.now;
+        assert(s.hub.accepted == before + 1u32);
+        s.after(20000);
+        let down = s.host.at(n) ?? panic("missing report");
+        assert(down.value.down(20) && down.at + 9u64 >= received_by + 760u64);
+    }
+}
+
+@test
+fn sweep_one_millisecond_of_mouse_phase() can(Panic) {
+    // Cover every starting microsecond and a different retry-jitter seed per
+    // phase, including the cold handshake and an overlapping opposite half.
+    for phase in 0usize..1000usize {
+        var s = Simulation.new(1u64 + phase as u64);
+        s.set_mouse(true);
+        s.after(phase as u64);
+        for j in 0usize..8usize {
+            let pos = if j % 2usize == 0 { 1usize } else { 8usize };
+            s.key(pos, true);
+            s.after(10000);
+            s.key(pos, false);
+            s.after(15000);
+        }
+        s.set_mouse(false);
+        s.after(250000);
+        let first = s.host.at(0) ?? panic("lost first press");
+        assert(first.at - (phase as u64) < 20000);
+        assert(s.host.count == 16 && idle(s) && s.mouse_sent == 201);
+        for j in 0usize..8usize {
+            let n = 2u64 * (j as u64);
+            let press = s.host.at(n) ?? panic("lost press");
+            let release = s.host.at(n + 1u64) ?? panic("lost release");
+            let code = if j % 2usize == 0 { 20u8 } else { 12u8 };
+            assert(press.value.down(code) && release.value == Report.empty());
+        }
+    }
+}
+
+@test
+fn busy_channel_bursts_and_bounded_history() can(Panic) {
+    var s = Simulation.new(200);
+    s.busy(1);
+    s.air.faults.burst = 2;
+    s.key(2, true);
+    s.after(95000);
+    assert(s.hub.channel == 1 && s.host.last.down(26));
+    s.busy(0);
+    s.release_all();
+    s.after(320000);
+    assert(idle(s));
+}
+
+@test
+fn edge_as_scanner_rearms_and_power_accounting() can(Panic) {
+    var s = Simulation.new(501);
+    s.key(0, true);
+    s.after(10000);
+    s.key(0, false);
+    s.after(5060);
+    s.key(3, true);
+    s.after(20000);
+    assert(s.host.last.down(8) && !s.host.last.down(41));
+    s.release_all();
+    s.after(1000000);
+    let m = s.halves[0].meter;
+    assert(m.active + m.sleep() == s.clock.now && m.tx + m.rx <= m.elapsed);
+    assert(m.scan <= m.active && m.peripheral >= m.scan);
+    assert(m.average_ua(s.profile) > s.halves[1].meter.average_ua(s.profile));
+    assert(idle(s));
+}
+
+@test
+fn release_during_channel_change_arrives_before_lease_expiry() can(Panic) {
+    var s = Simulation.new(200);
+    s.key(2, true);
+    s.after(15000);
+    assert(s.host.last.down(26));
+    s.busy(1);
+    s.after(2000);
+    s.key(2, false);
+    s.after(60000);
+    assert(s.hub.channel == 1 && s.hub.expired == 0);
+    assert(idle(s) && s.halves[0].tx.linked);
+}
+
+@test
+fn dongle_resamples_a_blocked_channel_after_power_cycle() can(Panic) {
+    var s = Simulation.new(200);
+    s.busy(1);
+    s.after(30000);
+    assert(s.hub.channel == 1);
+    s.power(2, false);
+    let before = s.clock.events;
+    s.after(1000000);
+    assert(s.clock.events == before);
+    s.power(2, true);
+    s.key(2, true);
+    s.after(1000000);
+    assert(s.hub.channel == 1 && s.host.last.down(26));
+    s.key(2, false);
+    s.after(30000);
+    assert(idle(s));
+}

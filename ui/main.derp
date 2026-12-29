@@ -1,0 +1,149 @@
+import std.core.text.{parse_u64};
+import std.linux.args.{arg_eq, arg_to_strbuf, count};
+import std.alloc.str.{StrBuf};
+import std.linux.fs.{eprintln, read_regular, stat, File, O_EXCL, O_WRONLY, O_CREAT};
+import peripherals.timeline.{begin_input, finish_input, inspect_input, play_input, input};
+import peripherals.recording.{MAX_RECORD};
+import peripherals.simulation.{Simulation};
+import rune.{Mode, UiError, run};
+import controller.{Desk};
+import keycaps.{Thumbs};
+import session.{Window, display};
+import check_view.{exercise, restored_frame};
+import uinput.{Output};
+import peripherals.evdev.{Relay};
+import peripherals.calibration.{load_profile};
+import peripherals.energy.{Profile};
+
+fn usage() -> i32 can(Block) {
+    eprintln("usage: slimboard_simulator [--reserved] [--seed N] [--profile FILE] [--record FILE] [--snapshot FILE | --check-view FILE | --uinput]");
+    eprintln("       slimboard_simulator --replay FILE [--snapshot FILE]");
+    return 2;
+}
+
+fn start(inout w: Window, path: usize, check: bool, source: usize) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    if path == 0 {
+        return run::[Window](inout w, "Slimboard", 1200, 836, Mode.Window, display);
+    }
+    let file = try arg_to_strbuf(path) else |e| return Err(UiError.Invalid);
+    defer (move file).dispose();
+    if source != 0 {
+        let name = try arg_to_strbuf(source) else |e| return Err(UiError.Invalid);
+        defer (move name).dispose();
+        let log = try stat(name.as_slice()) else |e| return Err(UiError.Native);
+        if let Ok(png) = stat(file.as_slice()) {
+            ensure(png.ino != log.ino || png.dev_major != log.dev_major || png.dev_minor != log.dev_minor, UiError.Invalid);
+        }
+    }
+    if check { return exercise(inout w, file.as_slice()); }
+    if w.desk.paused { return restored_frame(inout w, file.as_slice()); }
+    return run::[Window](inout w, "Slimboard", 1200, 836, Mode.Snapshot(file.as_slice()), display);
+}
+
+fn capture(inout w: Window, path: usize, snapshot: usize, check: bool) -> Result[(), UiError] can(Alloc, Ffi, Block) {
+    let name = try arg_to_strbuf(path) else |e| return Err(UiError.Invalid);
+    defer (move name).dispose();
+    let file = try File.open(name.as_slice(), O_CREAT | O_EXCL | O_WRONLY, 384u32) else |e| {
+        eprintln("Cannot create recording. Use a new file.");
+        return Err(UiError.Native);
+    };
+    let ok = begin_input(inout w.log, w.desk.seed, w.desk.sim.profile)
+        && (!w.desk.sim.reserved || input(inout w.desk.sim, inout w.log, "reserve", 1) == Ok(()));
+    let result = if ok { start(inout w, snapshot, check, path) } else { Err(UiError.Application) };
+    let complete = finish_input(inout w.log, w.desk.sim.clock.now);
+    let saved = complete && file.write_all(w.log.as_slice()) == Ok(());
+    let closed = (move file).close();
+    if !saved || closed != Ok(()) {
+        eprintln("Recording incomplete. Check the file size, duration and disk space.");
+        return Err(UiError.Native);
+    }
+    return result;
+}
+
+fn restore(inout w: Window, path: usize) -> bool can(Alloc, Ffi, Block, Panic) {
+    let name = try arg_to_strbuf(path) else |e| return false;
+    defer (move name).dispose();
+    let data = try read_regular(name.as_slice(), MAX_RECORD) else |e| return false;
+    defer (move data).dispose();
+    let meta = inspect_input(data.as_slice()) ?? return false;
+    w.desk.seed = meta.seed;
+    w.desk.sim = Simulation.new(meta.seed);
+    w.desk.sim.profile = meta.profile;
+    if !play_input(inout w.desk.sim, data.as_slice()[meta.start..]) { return false; }
+    w.desk.restore_pins();
+    return true;
+}
+
+fn main() -> i32 can(Alloc, Ffi, Block, Panic) {
+    var seed = 12345u64;
+    var file = 0usize;
+    var config = 0usize;
+    var record = 0usize;
+    var replay = 0usize;
+    var seeded = false;
+    var check = false;
+    var uinput = false;
+    var reserved = false;
+    var i = 1usize;
+    while i < count() {
+        if arg_eq(i, "--reserved") && !reserved {
+            reserved = true;
+            i += 1usize;
+            continue;
+        }
+        if arg_eq(i, "--uinput") && !uinput {
+            uinput = true;
+            i += 1usize;
+            continue;
+        }
+        let next = i + 1usize;
+        if next == count() { return usage(); }
+        if arg_eq(i, "--seed") && !seeded {
+            seeded = true;
+            let value = try arg_to_strbuf(next) else |e| return usage();
+            defer (move value).dispose();
+            seed = parse_u64(value.as_slice()) ?? return usage();
+        } else if arg_eq(i, "--record") && record == 0 {
+            record = next;
+        } else if arg_eq(i, "--replay") && replay == 0 {
+            replay = next;
+        } else if arg_eq(i, "--profile") && config == 0 {
+            config = next;
+        } else if (arg_eq(i, "--snapshot") || arg_eq(i, "--check-view")) && file == 0 {
+            file = next;
+            check = arg_eq(i, "--check-view");
+        }
+        else { return usage(); }
+        i += 2usize;
+    }
+    if uinput && (file != 0 || record != 0 || replay != 0) { return usage(); }
+    if replay != 0 && (seeded || config != 0 || check || record != 0 || reserved) { return usage(); }
+    var profile = Profile { ..default };
+    if config != 0 { profile = load_profile(config) ?? return 2; }
+    let output = try Output.open(uinput) else |e| {
+        eprintln("Could not create a Linux virtual keyboard. Check /dev/uinput permissions.");
+        return 1;
+    };
+    var w = Window { desk: Desk.new(seed), thumbs: Thumbs.new(), live: file == 0,
+        output: move output, relay: Relay.new(), log: StrBuf.new() };
+    defer (move w).dispose();
+    w.desk.uinput = uinput;
+    w.desk.sim.profile = profile;
+    w.desk.sim.reserved = reserved;
+    if uinput { eprintln("uinput enabled. Live simulated keys may trigger desktop shortcuts."); }
+    if replay != 0 && !restore(inout w, replay) {
+        eprintln("Cannot replay timeline. Use a complete DP-INPUT1 file.");
+        return 1;
+    }
+    let result = if record != 0 { capture(inout w, record, file, check) } else { start(inout w, file, check, replay) };
+    if let Err(e) = result {
+        match e {
+            UiError.Native => eprintln("Rune could not open the display or the output file"),
+            UiError.Invalid => eprintln("Invalid Rune geometry or argument"),
+            UiError.Application => eprintln("Simulation failed"),
+            _ => eprintln("Rune frame failed"),
+        }
+        return 1;
+    }
+    return 0;
+}

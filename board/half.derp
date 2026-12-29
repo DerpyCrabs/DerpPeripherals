@@ -1,0 +1,116 @@
+import paired.{ROLE, ROOT};
+import nor.{park};
+import platform.{setup, time, clock_wrapped, events, GPIO, RADIO, random_ready, random_peek, random_consume, crystal_start, crystal_stop, crystal_ready, bootloader, wait};
+import gpio.{arm, init, active, sample};
+import radio.{Radio};
+import radio_frame.{HELLO};
+import matrix.{Scanner};
+import transmitter.{Transmitter, KEEP_CRYSTAL_US};
+import timebase.{Rtc, NEVER, earlier, remaining};
+import telemetry.{Battery};
+import battery.{Adc};
+
+static_assert(ROLE < 2);
+
+@export("C")
+@max_stack(8192)
+pub fn firmware() can(Mmio, RawPtr, Asm, IrqUnsafe) {
+    let reset = setup();
+    var adc = Adc.init();
+    park();
+    init();
+    var rtc = Rtc.new();
+    var scan = Scanner.new();
+    var tx = Transmitter.new(ROLE as u8, ROOT);
+    tx.battery = Battery.new(reset);
+    var radio = Radio.init(ROLE);
+    var next_scan = NEVER;
+    var sampled = 0u32;
+    var ack_start = 0u32;
+    var window = 0u32;
+    var crystal = false;
+    var wake = !arm();
+
+    loop {
+        let flags = events();
+        let now = time(inout rtc);
+        if wake || (flags & GPIO != 0 && next_scan == NEVER) {
+            let wrapped = clock_wrapped();
+            tx.wake(now, wrapped);
+            adc.request(inout tx.battery, now, wrapped);
+            active();
+            if !crystal { crystal_start(); crystal = true; }
+            next_scan = 0;
+            wake = false;
+        }
+        if (flags & RADIO != 0 || radio.delay(now) == 0) && radio.completed() {
+            let sent = radio.sent();
+            let received = radio.listening();
+            let packet = radio.finished();
+            if sent && window != 0 {
+                ack_start = now;
+                radio.listen(tx.channel, now, window);
+            } else if received {
+                if let Some(reply) = packet {
+                    if tx.confirm(reply, now) && tx.take_boot() {
+                        bootloader();
+                    }
+                }
+                // Unrelated traffic never extends a receive window.
+                if tx.waiting {
+                    let current = time(inout rtc);
+                    radio.listen(tx.channel, current, remaining(current, ack_start, window));
+                }
+            }
+        }
+        let checked = time(inout rtc);
+        adc.poll(inout tx.battery, checked);
+        if radio.delay(checked) == 0 { radio.stop(checked); }
+        if next_scan != NEVER && remaining(checked, sampled, next_scan) == 0 {
+            sampled = checked;
+            adc.request(inout tx.battery, checked, false);
+            if scan.sample(ROLE, sample(), checked) { tx.update(scan.stable, scan.settled_at); }
+            next_scan = scan.delay();
+            let _ = tx.contact(scan.raw, next_scan == NEVER, checked);
+            if next_scan == NEVER { wake = !arm(); }
+        }
+
+        let dispatch = time(inout rtc);
+        if radio.idle() && tx.delay(dispatch) == 0 {
+            if !crystal { crystal_start(); crystal = true; }
+            let need = tx.needs_random(dispatch);
+            if crystal_ready() && (!need || random_ready()) {
+                let nonce = if need { random_peek() } else { [0u8; 12] };
+                if let Some(packet) = tx.transmit(dispatch, nonce) {
+                    if need && packet.kind() == HELLO && nonce == packet.random() { random_consume(); }
+                    window = tx.response_window(packet.kind());
+                    let launch = time(inout rtc);
+                    tx.launched(launch -% dispatch);
+                    radio.send(packet, tx.channel, 0, launch);
+                } else if need && random_ready() {
+                    // A zero or repeated nonce cannot start a handshake.
+                    random_consume();
+                }
+            }
+        }
+
+        let at = time(inout rtc);
+        var delay = if next_scan == NEVER { NEVER } else { remaining(at, sampled, next_scan) };
+        if wake { delay = 0; }
+        if radio.idle() {
+            let due = tx.delay(at);
+            if due != 0 {
+                // Keep HFXO through debounce and closely spaced retries.
+                // Long heartbeat intervals and link searches use LFCLK only.
+                if crystal && due > KEEP_CRYSTAL_US && (next_scan == NEVER || scan.stable != 0 || tx.waiting) {
+                    crystal_stop();
+                    crystal = false;
+                }
+                delay = earlier(delay, due);
+            } else if !crystal || (crystal_ready() && (!tx.needs_random(at) || random_ready())) {
+                delay = 0;
+            }
+        } else { delay = earlier(delay, radio.delay(at)); }
+        wait(inout rtc, at, earlier(delay, adc.delay(at)));
+    }
+}

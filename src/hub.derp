@@ -1,0 +1,518 @@
+import radio_frame.{Packet, HELLO, CHALLENGE, STATE, ACK, NOTICE, BOOT_CMD, RESET_CMD, handshake, verify_handshake, derive_session, open_frame, seal, SEND_US};
+import snapshot.{occurred, RESYNC_US, MAX_AGE_US};
+import keyboard.{Keyboard};
+import layout.{COMBO_US};
+import matrix.{ALL_KEYS, PRESS_US, SAMPLE_US};
+import timebase.{remaining, earlier, NEVER};
+import transmitter.{LEASE_US, TX_DBM};
+import telemetry.{Link, valid_state};
+
+// When both radios join, the first all-up message and a potential combo
+// partner can overtake one another. Keep at most one snapshot per peer.
+const REORDER_US: u32 = 12000u32;
+const JOIN_US: u32 = 16000u32;
+const PROBE_US: u32 = 8000u32;
+const OPEN_US: u32 = 20000u32;
+const ORDER_LIMIT_US: u32 = 20000u32;
+const PERIODIC_QUIET_US: u32 = 40000u32;
+const PERIOD_US: u32 = 1000u32;
+const GAP_US: u32 = PERIOD_US + 250u32;
+// In the phase sweep, simultaneous taps produce up to four repeats
+// and Shift+Q with a 1 kHz stream produces five on a clean channel.
+const RETUNE_REPEATS: u8 = 6u8;
+
+fn preceding_gap(at: u32, previous: u32) -> bool {
+    let span = at -% previous;
+    return span > GAP_US && span < 9000;
+}
+
+struct Peer {
+    root: [u8; 32],
+    linked: bool = false,
+    session: [u8; 32] = [0u8; 32],
+    pending: bool = false,
+    deferred: bool = false,
+    staged: u32 = 0u32,
+    staged_at: u32 = 0u32,
+    initial: bool = false,
+    order_us: u32 = 0u32,
+    notice: u32 = 0u32,
+    contact: bool = false,
+    notice_at: u32 = 0u32,
+    derived: bool = false,
+    offered: [u8; 32] = [0u8; 32],
+    request: Packet,
+    challenge: Packet,
+    last: Packet,
+    reply: Packet,
+    heard: u32 = 0u32,
+    offered_at: u32 = 0u32,
+    probe_at: u32 = 0u32,
+    offer_anchor: u32 = 0u32,
+    sync_at: u32 = 0u32,
+    sampled_at: u32 = 0u32,
+    retired: u32 = 0u32,
+    retired_at: u32 = 0u32,
+    repeats: u8 = 0u8,
+}
+
+impl Peer {
+    fn new(root: [u8; 32]) -> Peer {
+        let blank = Packet.empty();
+        return Peer { root: root, request: blank, challenge: blank, last: blank, reply: blank, ..default };
+    }
+
+    fn hello(inout self, p: Packet, now: u32, entropy: [u8; 12]) -> Option[Packet] {
+        if !verify_handshake(p, self.root, HELLO, p.peer(), [0u8; 12]) { return None; }
+        if entropy == [0u8; 12] || entropy == self.challenge.random() { return None; }
+        self.derived = false;
+        self.challenge = handshake(self.root, CHALLENGE, p.peer(), entropy, p.random());
+        self.request = p;
+        self.pending = true;
+        // A new challenge can still recover on this channel. Cancel a
+        // pending switch, but retain earlier evidence until STATE arrives.
+        if self.repeats >= RETUNE_REPEATS { self.repeats = 0; }
+        self.offered_at = now;
+        self.probe_at = now;
+        self.offer_anchor = now;
+        return Some(self.challenge);
+    }
+
+    fn prepare(inout self) {
+        if !self.pending || self.derived { return; }
+        self.offered = derive_session(self.root, self.request.random(), self.challenge.random()) ?? return;
+        self.derived = true;
+    }
+
+    fn retry(inout self) {
+        if self.repeats < RETUNE_REPEATS { self.repeats += 1u8; }
+    }
+
+    // A notice can reserve a brief ordering window, never ACK a key, change
+    // the session or renew a lease. Reject repeats even after its timer ends.
+    fn announce(inout self, p: Packet, now: u32) -> bool {
+        if !self.linked || p.sequence() <= self.last.sequence() || p.sequence() <= self.notice { return false; }
+        if open_frame(self.session, p, NOTICE, p.peer()) != Some((0u32, 0u32)) { return false; }
+        self.notice = p.sequence();
+        self.contact = true;
+        self.notice_at = now;
+        return true;
+    }
+
+    fn decode(inout self, p: Packet) -> Option[(u32, u32)] {
+        // Do not change the live session until the client proves receipt of
+        // a fresh challenge. Retries of the old session may still arrive.
+        if self.pending { self.prepare(); }
+        if self.pending && self.derived {
+            if let Some(value) = open_frame(self.offered, p, STATE, p.peer()) {
+                if !valid_state(value.0) { return None; }
+                self.session = self.offered;
+                self.notice = 0;
+                self.sync_at = self.offer_anchor;
+                self.linked = true;
+                self.pending = false;
+                return Some(value);
+            }
+        }
+        if !self.linked || p.sequence() <= self.last.sequence() || p.sequence() <= self.notice { return None; }
+        let value = try open_frame(self.session, p, STATE, p.peer());
+        if !valid_state(value.0) { return None; }
+        return Some(value);
+    }
+}
+
+pub struct Hub {
+    peers: [Peer; 2],
+    pub links: [Link; 2],
+    pub keys: Keyboard,
+    pub accepted: u32 = 0u32,
+    pub duplicates: u32 = 0u32,
+    pub expired: u32 = 0u32,
+    pub rejected: u32 = 0u32,
+    pub channel: usize = 0usize,
+    busy: u8 = 0u8,
+    damaged: u8 = 0u8,
+    periodic: bool = false,
+    periodic_at: u32 = 0u32,
+    missed_motion: bool = false,
+    missing_at: u32 = 0u32,
+    previous_motion: u32 = 0u32,
+}
+
+impl Hub {
+    pub fn elapse(inout self, ms: u32) {
+        if ms == 0 { return; }
+        for side in 0usize..2usize {
+            self.links[side].advance(ms);
+            if self.links[side].last_ms > (MAX_AGE_US + LEASE_US) / 1000u32 {
+                self.peers[side].retired = 0;
+            }
+        }
+    }
+
+    pub fn diagnostics(self) -> [u8; 60] {
+        var data = [0u8; 60];
+        data[0] = 1;
+        for i in 0usize..2usize { self.links[i].encode(TX_DBM, inout data, 4usize + i * 28usize); }
+        return data;
+    }
+
+    pub fn new(left: [u8; 32], right: [u8; 32]) -> Hub {
+        return Hub { peers: [Peer.new(left), Peer.new(right)], links: [Link { ..default }; 2],
+            keys: Keyboard.new(), ..default };
+    }
+
+    // Wake on the authenticated make, even if it is waiting for the
+    // other hand. Dispatching both edges in one turn can leave the
+    // layout's final mask unchanged and would hide a short tap.
+    pub fn received_masks(self) -> [u32; 2] {
+        var result = self.keys.masks;
+        for i in 0usize..2usize {
+            if self.peers[i].deferred { result[i] = self.peers[i].staged; }
+        }
+        return result;
+    }
+
+    // CRC or length errors arrive before packet authentication. Count
+    // evidence in one sample interval, never hop once per bad packet.
+    pub fn damaged_frame(inout self) {
+        if self.damaged < 2 { self.damaged += 1u8; }
+    }
+
+    // Retune at a sample boundary, after launching any pending ACK on
+    // the original frequency. A healthy hand cannot clear the other's loss.
+    pub fn retune_due(self) -> bool {
+        return self.peers[0].repeats >= RETUNE_REPEATS || self.peers[1].repeats >= RETUNE_REPEATS;
+    }
+
+    pub fn observe_interference(inout self, strong: bool) {
+        let noisy = strong || self.damaged >= 2;
+        self.damaged = 0;
+        if noisy { self.busy += 1u8; }
+        else { self.busy = 0; }
+        if self.busy >= 3 || self.retune_due() {
+            self.channel = (self.channel + 1usize) % 3usize;
+            self.busy = 0;
+            for i in 0usize..2usize { self.peers[i].repeats = 0; }
+        }
+    }
+
+    // Both halves still need time to join the schedule. A missing motion
+    // slot is not evidence that a keyboard frame collided with it.
+    pub fn scheduled_input(inout self, now: u32) {
+        self.periodic = true;
+        self.periodic_at = now;
+        self.missed_motion = false;
+    }
+
+    // Called only for an authenticated periodic stream. No coordination
+    // message or listener is needed on a sleeping keyboard.
+    pub fn periodic_input(inout self, now: u32) {
+        if self.periodic && now -% self.periodic_at > GAP_US {
+            self.missed_motion = true;
+            self.previous_motion = self.periodic_at;
+            self.missing_at = now;
+        }
+        self.periodic = true;
+        self.periodic_at = now;
+    }
+
+    pub fn turnaround(self, reply: Packet, now: u32) -> u32 {
+        // Aim to finish CHALLENGE in the first half of the next motion
+        // period. Stagger the hands by two LFCLK ticks. Never send earlier
+        // than the processing budget or beyond the HELLO receive window.
+        if self.periodic && reply.kind() == CHALLENGE {
+            let phase = (now -% self.periodic_at) % PERIOD_US;
+            let (target, floor) = if reply.peer() == 0 { (400u32, 760u32) } else { (450u32, 700u32) };
+            let wait = PERIOD_US + target - (SEND_US as u32) - phase;
+            return if wait < floor { floor } else { wait };
+        }
+        // Keep ACKs close to the same phase as the original frame under
+        // 1 kHz load. Without it allow the fastest normal response.
+        return if reply.kind() == CHALLENGE || self.periodic { 760u32 } else { 120u32 };
+    }
+
+    fn staged_delay(self, side: usize, now: u32) -> u32 {
+        let bound = if self.peers[side].staged == 0 && self.peers[1usize - side].pending { JOIN_US }
+            else { self.peers[side].order_us };
+        let delay = remaining(now, self.peers[side].staged_at, bound);
+        // HELLO can arrive after the other side's first snapshot. Give
+        // that confirmed contender the rest of the original time budget.
+        if self.periodic && self.peers[side].staged != 0 && self.peers[side].initial
+            && self.peers[1usize - side].pending {
+            let limit = remaining(now, self.peers[side].sampled_at, ORDER_LIMIT_US);
+            if delay < limit { return limit; }
+        }
+        return delay;
+    }
+
+    // An isolated make normally takes the immediate path. If the opposite
+    // hand has announced contact it can still be debouncing or retrying.
+    // Compare settled times before applying either layout action to HID.
+    fn order_delay(self, side: usize, first: bool, at: u32, now: u32, pending: bool, cold: bool) -> u32 {
+        if self.keys.masks != [0u32; 2] || self.keys.layers != 1 { return 0; }
+        let other = 1usize - side;
+        if self.peers[other].contact {
+            let left = remaining(now, self.peers[other].notice_at, JOIN_US);
+            if left != 0 { return earlier(left, remaining(now, at, 13500)); }
+        }
+        if !self.periodic {
+            if pending { return PROBE_US; }
+            if first && now -% at >= 2300 { return earlier(6000u32, remaining(now, at, 11500)); }
+            return if first && !cold { 3000u32 } else { 0u32 };
+        }
+        if pending {
+            return earlier(JOIN_US, remaining(now, at, if first { ORDER_LIMIT_US } else { 13500u32 }));
+        }
+        if first {
+            let budget = if cold { PROBE_US } else { REORDER_US };
+            return earlier(budget, remaining(now, at, 13000));
+        }
+        // A sleeping hand is not evidence of a contender. Paired cold
+        // probes cover both phases of the motion stream on first contact.
+        if cold { return 0; }
+        // A missing motion slot before the local make suggests a collision
+        // on the other hand. Do not count the ordinary cost of our own TX.
+        let since = now -% self.periodic_at;
+        let gap = since >= PERIOD_US && preceding_gap(at, self.periodic_at)
+            || self.missed_motion && now -% self.missing_at < 7000 && preceding_gap(at, self.previous_motion);
+        if gap { return remaining(now, at, 10000); }
+        if !self.peers[side].contact && since % PERIOD_US < 375 {
+            return remaining(now, at, 5500);
+        }
+        return 0;
+    }
+
+    fn dispatch(inout self, side: usize, now: u32) {
+        if self.peers[side].deferred {
+            self.peers[side].deferred = false;
+            self.keys.timed_snapshot(side, self.peers[side].staged, self.peers[side].sampled_at, now);
+        }
+    }
+
+    fn wait_for_release(inout self, side: usize, mask: u32, at: u32, now: u32) -> bool {
+        let gap = at -% self.peers[1usize - side].sampled_at;
+        // A single settled switch is first sampled for release one held
+        // scan after confirmation. A simultaneous chord needs no wait.
+        if gap < PRESS_US + SAMPLE_US || gap >= COMBO_US || !self.keys.combo_partner(side, mask) {
+            return false;
+        }
+        // A partner sampled just before the deadline may still be waiting
+        // for the first key's release. Extend delivery, never eligibility.
+        self.keys.in_transit(OPEN_US);
+        return self.keys.delay(now) > REORDER_US;
+    }
+
+    // Both edges now have the same debounce interval. Break a tie in
+    // favour of releasing the first combo key, even with Shift held.
+    fn precedes(self, side: usize, value: u32, at: u32, now: u32) -> bool {
+        let other = 1usize - side;
+        let previous = self.peers[other].sampled_at;
+        let staged = self.peers[other].staged;
+        let prev_up = self.keys.masks[other] & ~staged != 0;
+        let next_up = self.keys.masks[side] & ~value != 0;
+        if previous != at { return now -% previous > now -% at; }
+        if prev_up && self.keys.combo_partner(side, value) { return true; }
+        if next_up && self.keys.combo_partner(other, staged) { return false; }
+        return staged == 0;
+    }
+
+    pub fn advance(inout self, now: u32) {
+        if self.periodic && remaining(now, self.periodic_at, PERIODIC_QUIET_US) == 0 {
+            self.periodic = false;
+            self.missed_motion = false;
+        }
+        if let Some(side) = self.keys.combo_peer() {
+            let probe = self.peers[side].pending && remaining(now, self.peers[side].offered_at, OPEN_US) != 0;
+            if self.peers[side].contact || probe { self.keys.in_transit(OPEN_US); }
+            else if self.periodic && self.keys.delay(now) == 0 {
+                // A missing motion slot can cover both the opposing
+                // contact notice and its first state packet.
+                let gap = now -% self.periodic_at > GAP_US
+                    || self.missed_motion && now -% self.missing_at < 4000;
+                self.keys.in_transit(if gap { OPEN_US } else { GAP_US });
+            }
+        }
+        for i in 0usize..2usize {
+            if self.peers[i].contact && remaining(now, self.peers[i].notice_at, JOIN_US) == 0 {
+                self.peers[i].contact = false;
+            }
+            if self.peers[i].deferred && self.staged_delay(i, now) == 0 {
+                self.dispatch(i, now);
+            }
+            if self.peers[i].pending && remaining(now, self.peers[i].offered_at, LEASE_US) == 0 {
+                self.peers[i].pending = false;
+            }
+            if self.keys.masks[i] != 0 && remaining(now, self.peers[i].heard, LEASE_US) == 0 {
+                self.peers[i].retired = self.keys.masks[i];
+                self.peers[i].retired_at = self.peers[i].heard +% LEASE_US;
+                // A just-issued challenge needs this channel for the
+                // first STATE, even if the old hold expires in between.
+                if !self.peers[i].pending || now -% self.peers[i].offered_at >= PROBE_US {
+                    self.peers[i].repeats = RETUNE_REPEATS;
+                }
+                self.keys.disconnect(i);
+                self.peers[i].linked = false;
+                self.expired = self.expired +% 1u32;
+                self.links[i].expired = self.links[i].expired +% 1u32;
+            }
+        }
+        self.keys.advance(now);
+    }
+
+    pub fn delay(self, now: u32) -> u32 {
+        var next = self.keys.delay(now);
+        if self.periodic { next = earlier(next, remaining(now, self.periodic_at, PERIODIC_QUIET_US)); }
+        for i in 0usize..2usize {
+            if self.peers[i].contact { next = earlier(next, remaining(now, self.peers[i].notice_at, JOIN_US)); }
+            if self.peers[i].deferred { next = earlier(next, self.staged_delay(i, now)); }
+            if self.peers[i].pending { next = earlier(next, remaining(now, self.peers[i].offered_at, LEASE_US)); }
+            if self.keys.masks[i] != 0 { next = earlier(next, remaining(now, self.peers[i].heard, LEASE_US)); }
+        }
+        return next;
+    }
+
+    pub fn receive(inout self, p: Packet, now: u32, entropy: [u8; 12]) -> Option[Packet] {
+        self.advance(now);
+        if p.kind() == NOTICE {
+            let side = p.peer() as usize;
+            if side >= 2 || !self.peers[side].announce(p, now) { self.rejected = self.rejected +% 1u32; }
+            return None;
+        }
+        let result = self.accept(p, now, entropy);
+        if result == None { self.rejected = self.rejected +% 1u32; }
+        return result;
+    }
+
+    // Record the actual launch including any turnaround delay. During
+    // CHALLENGE, overlap key derivation with EasyDMA and the other CPU.
+    pub fn reply_sent(inout self, reply: Packet, launch: u32) {
+        let side = reply.peer() as usize;
+        if side >= 2 { return; }
+        let end = launch +% (SEND_US as u32);
+        if reply.kind() == CHALLENGE {
+            self.peers[side].offer_anchor = end;
+            self.peers[side].prepare();
+        } else if reply.kind() == ACK { self.peers[side].sync_at = end; }
+    }
+
+    fn order_snapshot(inout self, side: usize, seq: u32, raw: u32, offset: u32, now: u32) {
+        let at = occurred(offset, self.peers[side].sync_at, now) ?? now;
+        // After a lost ACK, a new session can resend keys already released
+        // by the lease. Suppress only those bits in pre-expiry history.
+        // A release between two taps of the same key clears that bit.
+        // A live hold can be sampled just before the lease ends while
+        // its packet finishes just after it, within one scan interval.
+        if now -% at <= SAMPLE_US || now -% at < now -% self.peers[side].retired_at {
+            self.peers[side].retired = 0;
+        }
+        self.peers[side].retired &= raw;
+        // Keep suppressing the same held bits through the rest of the
+        // backlog, including rollover sampled after the lease expired.
+        if self.peers[side].retired != 0 { self.peers[side].retired_at = now; }
+        let value = raw & ~self.peers[side].retired;
+        // A rekey after ACK loss may carry the same mask under a fresh
+        // counter. It proves liveness but does not create an edge or
+        // change the ordering deadline. Heartbeats follow the same rule.
+        let prior = if self.peers[side].deferred { self.peers[side].staged } else { self.keys.masks[side] };
+        let other = 1usize - side;
+        if prior == value {
+            // A confirmed empty peer resolves the opposite side's wait
+            // for a possible chord partner. Only flush an all-up snapshot.
+            if value == 0 && !self.peers[side].pending && self.peers[other].staged == 0 {
+                self.dispatch(other, now);
+            }
+            return;
+        }
+        self.dispatch(side, now);
+        let competing = self.peers[other].deferred;
+        if competing && self.precedes(side, value, at, now) { self.dispatch(other, now); }
+        let pending = self.peers[other].pending && remaining(now, self.peers[other].offered_at, OPEN_US) != 0;
+        // Under sustained mouse traffic a short tap may finish even before
+        // the other HELLO gets through. Only wait for a bounded first probe.
+        let cold = !self.peers[other].linked || now -% self.peers[other].heard >= RESYNC_US;
+        let probe = (self.periodic || self.peers[other].contact || pending)
+            && self.keys.masks[other] == 0
+            && self.keys.layers == 1 && self.keys.usb.current.mods == 0
+            && remaining(at, self.peers[side].sampled_at, 15000) != 0;
+        let release = value == 0 && seq == 2 && self.keys.masks[side] != 0;
+        let modifier = self.periodic && self.keys.masks[other] != 0 && self.keys.releases_modifier(side, value);
+        let combo = value != 0 && self.wait_for_release(side, value, at, now);
+        // A short chord can end locally before the partner's first
+        // snapshot survives contention. Preserve its sampled release so
+        // precedes() can still distinguish a chord from adjacent taps.
+        let partner = self.keys.combo_peer() == Some(other)
+            && (self.peers[other].contact || pending || self.periodic);
+        let order = if value == 0 && partner { remaining(now, at, REORDER_US) }
+        else if release && self.peers[other].pending { JOIN_US }
+        else if modifier { REORDER_US }
+        else if value == 0 && probe { remaining(now, at, JOIN_US) }
+        else if !competing && value != 0 {
+            self.order_delay(side, seq == 1, at, now, pending, cold)
+        } else { 0u32 };
+        self.peers[side].sampled_at = at;
+        if (!competing && order != 0) || (combo && !self.peers[other].deferred) {
+            self.peers[side].deferred = true;
+            self.peers[side].staged = value;
+            self.peers[side].staged_at = now;
+            self.peers[side].initial = seq == 1;
+            self.peers[side].order_us = if combo { REORDER_US } else { order };
+        } else {
+            self.keys.timed_snapshot(side, value, at, now);
+        }
+        self.dispatch(other, now);
+    }
+
+    fn accept(inout self, p: Packet, now: u32, entropy: [u8; 12]) -> Option[Packet] {
+        let side = p.peer() as usize;
+        if side > 1 { return None; }
+        if p.kind() == HELLO {
+            if self.peers[side].pending && p == self.peers[side].request {
+                self.duplicates = self.duplicates +% 1u32;
+                self.links[side].duplicates = self.links[side].duplicates +% 1u32;
+                // The second cold probe is intentional. Count only late
+                // attempts, once per response window even for paired TX.
+                if now -% self.peers[side].probe_at >= 1000 {
+                    self.peers[side].probe_at = now;
+                    self.peers[side].retry();
+                }
+                return Some(self.peers[side].challenge);
+            }
+            return self.peers[side].hello(p, now, entropy);
+        }
+        if p.kind() != STATE { return None; }
+        if self.peers[side].linked && p == self.peers[side].last {
+            self.duplicates = self.duplicates +% 1u32;
+            self.links[side].duplicates = self.links[side].duplicates +% 1u32;
+            self.peers[side].retry();
+            return Some(self.peers[side].reply);
+        }
+        let (value, offset) = try self.peers[side].decode(p);
+        self.peers[side].repeats = 0;
+        self.links[side].observe(value);
+        self.order_snapshot(side, p.sequence(), value & ALL_KEYS, offset, now);
+        self.peers[side].contact = false;
+        var command = 0u32;
+        let bit = 1u8 << (side as u32);
+        if (self.keys.boot_request & bit) != 0 {
+            command = BOOT_CMD;
+            self.keys.boot_request &= ~bit;
+        }
+        if self.keys.clear_request {
+            self.keys.clear_request = false;
+            command = RESET_CMD;
+            for i in 0usize..2usize {
+                self.peers[i].pending = false;
+                self.peers[i].deferred = false;
+                self.peers[i].linked = false;
+                self.keys.disconnect(i);
+            }
+        }
+        let reply = try seal(self.peers[side].session, ACK, p.peer(), p.sequence(), command, 0);
+        self.peers[side].last = p;
+        self.peers[side].reply = reply;
+        self.peers[side].heard = now;
+        self.accepted = self.accepted +% 1u32;
+        return Some(reply);
+    }
+}
